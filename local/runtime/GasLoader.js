@@ -10,6 +10,7 @@ const SRC_DIR = path.join(ROOT_DIR, "src");
 const ENV_FILE = path.join(ROOT_DIR, ".env");
 
 const REQUIRED_CORE = [
+    "core/Workspace.js",
     "config/Config.js",
     "core/Database.js",
     "core/Helpers.js",
@@ -25,8 +26,7 @@ const REQUIRED_CORE = [
     "core/Seeder.js",
     "core/Model.js",
     "core/Controller.js",
-    "middleware/Authenticate.js",
-    "core/Workspace.js"
+    "middleware/Authenticate.js"
 ];
 
 const OPTIONAL_CORE = [

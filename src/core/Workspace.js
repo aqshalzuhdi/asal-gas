@@ -188,6 +188,7 @@ var WorkspaceSetup = {
                 generatedAppKey = true;
             }
 
+            var previousSheetId = String(existingProps.SHEET_ID || "").trim();
             var sheetId = String(props.getProperty("SHEET_ID") || "").trim();
             var generatedSheet = false;
             var envSheetId = (options.env && options.env.SHEET_ID) ? String(options.env.SHEET_ID).trim() : "";
@@ -238,6 +239,22 @@ var WorkspaceSetup = {
                 }
                 if ("_propsCache" in CONFIG) {
                     CONFIG._propsCache = null;
+                }
+            }
+
+            var sheetChanged = Boolean(sheetId && sheetId !== previousSheetId);
+            if (generatedSheet || sheetChanged || fresh) {
+                if (typeof invalidateAllCaches === "function") {
+                    invalidateAllCaches();
+                } else if (typeof invalidateSchemaCache === "function") {
+                    invalidateSchemaCache();
+                } else if (typeof CacheService !== "undefined" && CacheService.getScriptCache) {
+                    try {
+                        var cachePrefix = (typeof CACHE_CONFIG !== "undefined" && CACHE_CONFIG.PREFIX)
+                            ? CACHE_CONFIG.PREFIX
+                            : "GAS_DB_V1_";
+                        CacheService.getScriptCache().remove(cachePrefix + "INFORMATION_SCHEMA");
+                    } catch (_) { }
                 }
             }
 

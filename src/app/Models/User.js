@@ -1,26 +1,27 @@
 class User extends Model {
-    // table = "users";
-    // primaryKey = "id";
-    // timestamps = true;
-    // softDeletes = true;
+    constructor() {
+        super();
+        this.table = "users";
+        this.primaryKey = "id";
+        this.timestamps = true;
+        this.softDeletes = true;
 
-    guarded = ['id'];
+        this.guarded = ["id"];
 
-    // fillable = [
-    //     "name",
-    //     "username",
-    //     "email",
-    //     "password"
-    // ];
+        this.fillable = [
+            "name",
+            "username",
+            "email",
+            "password"
+        ];
 
-    hidden = [
-        "password",
-        "session",
-        "session_expires_at",
-        "deleted_at"
-    ];
+        this.hidden = [
+            "session",
+            "session_expires_at",
+            "password",
+            "deleted_at"
+        ];
 
-    casts = {
-        //
-    };
+        this.casts = {};
+    }
 }

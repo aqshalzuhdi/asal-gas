@@ -15,6 +15,9 @@ function registerRoutes() {
         Route.post("logout", "AuthController@logout");
         Route.get("verify", "AuthController@verifySession");
 
+        Route.match(["POST", "PUT", "PATCH"], "users/{id}/restore", "UserController@restore");
+        Route.match(["POST", "DELETE"], "users/{id}/force-delete", "UserController@forceDelete");
+
         Route.apiResource("users", "UserController");
     });
 }

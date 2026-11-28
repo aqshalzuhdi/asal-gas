@@ -101,6 +101,10 @@ function middlewareAuth(requestObject, isPost) {
                 userData[key] = row[j] !== undefined ? row[j] : "";
             }
 
+            if (typeof Model !== "undefined" && typeof Model.applyOutputTransforms === "function") {
+                userData = Model.applyOutputTransforms("users", userData, { withPassword: false });
+            }
+
             return {
                 status: true,
                 message: "Authorized",

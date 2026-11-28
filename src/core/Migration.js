@@ -67,6 +67,7 @@ AlterBlueprint.prototype.decimal = function (name) { return this._addColumnOp(na
 AlterBlueprint.prototype.boolean = function (name) { return this._addColumnOp(name); };
 AlterBlueprint.prototype.date = function (name) { return this._addColumnOp(name); };
 AlterBlueprint.prototype.datetime = function (name) { return this._addColumnOp(name); };
+AlterBlueprint.prototype.timestamp = function (name) { return this._addColumnOp(name); };
 AlterBlueprint.prototype.foreignId = function (name) { return this._addColumnOp(name); };
 
 AlterBlueprint.prototype.renameColumn = function (from, to) {
@@ -117,17 +118,22 @@ var Schema = {
 
         if (!targetSheet) {
             targetSheet = ss.insertSheet(tableName);
-            this._applyHeaders(targetSheet, columnNames);
-            this._trimUnusedColumns(targetSheet, columnNames.length);
+            if (columnNames.length > 0) {
+                this._applyHeaders(targetSheet, columnNames);
+                this._trimUnusedColumns(targetSheet, columnNames.length);
+            }
             Logger.log("[CREATED] Table '" + tableName + "' (" + columnNames.length + " columns)");
+            this._syncSchemaState(tableName);
             return;
         }
 
-        if (targetSheet.getLastColumn() === 0) {
+        if (targetSheet.getLastColumn() === 0 && columnNames.length > 0) {
             this._applyHeaders(targetSheet, columnNames);
             this._trimUnusedColumns(targetSheet, columnNames.length);
             Logger.log("[INITIALIZED] Table '" + tableName + "'");
         }
+
+        this._syncSchemaState(tableName);
     },
 
     table: function (tableName, callback) {
@@ -149,6 +155,8 @@ var Schema = {
                 self._execDropColumns(targetSheet, tableName, op.columns);
             }
         });
+
+        this._syncSchemaState(tableName);
     },
 
     rename: function (fromTable, toTable) {
@@ -158,6 +166,8 @@ var Schema = {
         }
         targetSheet.setName(toTable);
         Logger.log("[RENAMED] Table '" + fromTable + "' -> '" + toTable + "'");
+
+        this._syncSchemaState([fromTable, toTable]);
     },
 
     dropIfExists: function (tableName) {
@@ -171,6 +181,8 @@ var Schema = {
 
         ss.deleteSheet(targetSheet);
         Logger.log("[DROPPED] Table '" + tableName + "'");
+
+        this._syncSchemaState(tableName);
     },
 
     _getHeaders: function (targetSheet) {
@@ -189,13 +201,20 @@ var Schema = {
         }
 
         var insertColIndex = headers.length + 1;
+        var inserted = false;
+
         if (op.after) {
             var afterPos = headers.indexOf(op.after);
             if (afterPos !== -1) {
                 var afterCol1Based = afterPos + 1;
                 targetSheet.insertColumnAfter(afterCol1Based);
                 insertColIndex = afterCol1Based + 1;
+                inserted = true;
             }
+        }
+
+        if (!inserted && headers.length > 0 && insertColIndex > targetSheet.getMaxColumns()) {
+            targetSheet.insertColumnAfter(headers.length);
         }
 
         var headerCell = targetSheet.getRange(1, insertColIndex);
@@ -240,6 +259,7 @@ var Schema = {
     },
 
     _applyHeaders: function (targetSheet, columns) {
+        if (!Array.isArray(columns) || columns.length === 0) return;
         var headerRange = targetSheet.getRange(1, 1, 1, columns.length);
         headerRange.setValues([columns]);
         this._styleHeaderRange(headerRange);
@@ -255,9 +275,34 @@ var Schema = {
     },
 
     _trimUnusedColumns: function (targetSheet, activeColCount) {
+        if (activeColCount <= 0) return;
         var maxCols = targetSheet.getMaxColumns();
         if (maxCols > activeColCount) {
             targetSheet.deleteColumns(activeColCount + 1, maxCols - activeColCount);
+        }
+    },
+
+    _syncSchemaState: function (affectedTables) {
+        if (typeof SpreadsheetApp !== "undefined" && typeof SpreadsheetApp.flush === "function") {
+            SpreadsheetApp.flush();
+        }
+        var tables = Array.isArray(affectedTables)
+            ? affectedTables
+            : (affectedTables ? [affectedTables] : []);
+
+        if (typeof invalidateSheetCache === "function" && tables.length > 0) {
+            for (var i = 0; i < tables.length; i++) {
+                if (tables[i]) {
+                    invalidateSheetCache(tables[i], i === tables.length - 1);
+                }
+            }
+        } else if (typeof invalidateSchemaCache === "function") {
+            invalidateSchemaCache();
+        } else if (typeof CacheService !== "undefined" && CacheService.getScriptCache) {
+            try {
+                var prefix = typeof CACHE_CONFIG !== "undefined" ? CACHE_CONFIG.PREFIX : "GAS_DB_V1_";
+                CacheService.getScriptCache().remove(prefix + "INFORMATION_SCHEMA");
+            } catch (_) { }
         }
     }
 };
@@ -462,6 +507,6 @@ function migrateStatus() {
 
 function migrateFreshSeed() {
     var migRes = Migrator.fresh();
-    var seedRes = dbSeed();
+    var seedRes = typeof dbSeed === "function" ? dbSeed() : { status: false, message: "dbSeed() is not defined." };
     return { migration: migRes, seeder: seedRes };
 }

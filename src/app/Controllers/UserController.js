@@ -128,4 +128,36 @@ class UserController extends Controller {
 
         return User.destroy(user.id);
     }
+
+    restore(request, id) {
+        const nested = request.input("data");
+        const targetId = this._resolveTargetId(request, id, nested);
+
+        if (targetId === undefined || targetId === null || targetId === "") {
+            return failResponse("User ID is required.", 422);
+        }
+
+        const user = User.onlyTrashed().find(targetId);
+        if (!user) {
+            return failResponse("Trashed user not found.", 404);
+        }
+
+        return User.restore(user.id);
+    }
+
+    forceDelete(request, id) {
+        const nested = request.input("data");
+        const targetId = this._resolveTargetId(request, id, nested);
+
+        if (targetId === undefined || targetId === null || targetId === "") {
+            return failResponse("User ID is required.", 422);
+        }
+
+        const user = User.withTrashed().find(targetId);
+        if (!user) {
+            return failResponse("User not found.", 404);
+        }
+
+        return User.forceDelete(user.id);
+    }
 }

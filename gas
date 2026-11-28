@@ -124,6 +124,7 @@ const CLASP_FILE = path.join(ROOT_DIR, ".clasp.json");
 const CREDS_FILE = path.join(ROOT_DIR, "creds.json");
 
 const DEFAULT_FILE_PUSH_ORDER = [
+    "src/core/Workspace.js",
     "src/config/Config.js",
     "src/core/Database.js",
     "src/core/Helpers.js",
@@ -140,7 +141,6 @@ const DEFAULT_FILE_PUSH_ORDER = [
     "src/core/Model.js",
     "src/core/Controller.js",
     "src/middleware/Authenticate.js",
-    "src/core/Workspace.js"
 ];
 
 const LEGACY_CORE_FILES = new Set([
@@ -1010,14 +1010,49 @@ function extractGasException(combinedText) {
         .trim();
 }
 
+function resolveLocalClaspScript() {
+    const searchPaths = [ROOT_DIR];
+    if (process.platform === "win32") {
+        const whereRes = spawnSync("where", ["clasp.cmd"], { encoding: "utf8" });
+        const firstCmd = String(whereRes.stdout || "").split(/\r?\n/)[0].trim();
+        if (firstCmd) {
+            searchPaths.push(path.join(path.dirname(firstCmd), "node_modules"));
+        }
+    }
+    try {
+        const pkgPath = require.resolve("@google/clasp/package.json", { paths: searchPaths });
+        const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
+        const binRel = typeof pkg.bin === "string"
+            ? pkg.bin
+            : (pkg.bin && pkg.bin.clasp);
+        if (binRel) {
+            const absBin = path.resolve(path.dirname(pkgPath), binRel);
+            if (fs.existsSync(absBin)) return absBin;
+        }
+    } catch (_) { }
+    return null;
+}
+
+function execClaspSync(claspArgs, options = {}) {
+    const localClasp = resolveLocalClaspScript();
+    if (localClasp) {
+        return spawnSync(process.execPath, [localClasp, ...claspArgs], {
+            cwd: ROOT_DIR,
+            shell: false,
+            ...options
+        });
+    }
+    return spawnBinSync("npx", ["--quiet", "clasp", ...claspArgs], options);
+}
+
 function tryClaspRun(fnName, payloadObj, verbose = false) {
     const hasPayload = payloadObj !== null && payloadObj !== undefined;
-    const args = ["--quiet", "clasp", "run", fnName];
+    const args = ["run", fnName];
     if (hasPayload) {
         args.push("-p", JSON.stringify([payloadObj]));
     }
 
-    const proc = spawnBinSync("npx", args, {
+    const proc = execClaspSync(args, {
         encoding: "utf8",
         stdio: ["ignore", "pipe", "pipe"]
     });
@@ -1268,7 +1303,8 @@ function generateAppKey() {
 function readEnvKey(envPath, key) {
     if (!fs.existsSync(envPath)) return "";
     const content = fs.readFileSync(envPath, "utf8");
-    const regex = new RegExp(`^\\s*${key}\\s*=\\s*(.*)\\s*$`, "m");
+    const escapedKey = String(key).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const regex = new RegExp(`^[ \\t]*${escapedKey}[ \\t]*=[ \\t]*([^\\r\\n]*)$`, "m");
     const match = content.match(regex);
     if (!match) return "";
     return match[1].trim().replace(/^["']|["']$/g, "");
@@ -1316,6 +1352,9 @@ function resolveBaseUrl(envObj, fallbackUrl = "") {
 }
 
 function inspectRemoteWorkspace() {
+    if (!fs.existsSync(CREDS_FILE)) {
+        return null;
+    }
     const direct = tryClaspRun("inspectWorkspace", null, false);
     if (direct && !direct.__gasException && typeof direct === "object" && direct.status) {
         return direct;
@@ -1351,7 +1390,27 @@ function computeEnvDiff(appEnv, remoteProps) {
     return { added, changed };
 }
 
-async function resolveDeploySyncPlan(cfg, remoteState) {
+function normalizeEnvSyncPolicy(rawVal, isFresh) {
+    const val = String(rawVal ?? "").trim().toLowerCase();
+    if (!val) return isFresh ? "overwrite" : "ask";
+    if (["true", "1", "yes", "on", "merge"].includes(val)) return "merge";
+    if (["false", "0", "no", "off", "keep"].includes(val)) return "keep";
+    if (val === "overwrite") return "overwrite";
+    if (val === "ask") return "ask";
+    return isFresh ? "overwrite" : "ask";
+}
+
+function normalizeSheetPolicy(rawVal, isFresh) {
+    const val = String(rawVal ?? "").trim().toLowerCase();
+    if (!val) return isFresh ? "generate" : "ask";
+    if (["true", "1", "yes", "on", "env"].includes(val)) return "env";
+    if (["false", "0", "no", "off", "keep"].includes(val)) return "keep";
+    if (val === "generate") return "generate";
+    if (val === "ask") return "ask";
+    return isFresh ? "generate" : "ask";
+}
+
+async function resolveDeploySyncPlan(cfg, remoteState, fallbackUrl = "") {
     const envPath = path.join(ROOT_DIR, ".env");
     const rawEnv = loadLocalEnv(envPath);
     const appEnv = filterAppEnv(rawEnv);
@@ -1359,38 +1418,72 @@ async function resolveDeploySyncPlan(cfg, remoteState) {
     const isFresh = hasFlag("--fresh");
     const nonInteractive = hasFlag("--yes", "-y") || !process.stdin.isTTY || !process.stdout.isTTY;
 
-    const rawEnvSync = String(
-        getFlagValue("--env-sync") ||
-        rawEnv.GAS_DEPLOY_ENV_SYNC ||
-        (isFresh ? "overwrite" : "ask")
-    ).trim().toLowerCase();
-    const envSyncPolicy = ["ask", "keep", "merge", "overwrite"].includes(rawEnvSync)
-        ? rawEnvSync
-        : "ask";
+    const envSyncPolicy = normalizeEnvSyncPolicy(
+        getFlagValue("--env-sync") ?? rawEnv.GAS_DEPLOY_ENV_SYNC,
+        isFresh
+    );
+    const sheetPolicy = normalizeSheetPolicy(
+        getFlagValue("--sheet") ?? rawEnv.GAS_DEPLOY_SHEET_MODE,
+        isFresh
+    );
 
-    const rawSheetMode = String(
-        getFlagValue("--sheet") ||
-        rawEnv.GAS_DEPLOY_SHEET_MODE ||
-        (isFresh ? "generate" : "ask")
-    ).trim().toLowerCase();
-    const sheetPolicy = ["ask", "keep", "env", "generate"].includes(rawSheetMode)
-        ? rawSheetMode
-        : "ask";
-
-    const autoKeyRaw = String(rawEnv.GAS_DEPLOY_AUTO_KEY || "true").trim().toLowerCase();
+    const autoKeyRaw = String(rawEnv.GAS_DEPLOY_AUTO_KEY ?? "true").trim().toLowerCase();
     const autoGenerateKey = !["false", "0", "no", "off"].includes(autoKeyRaw);
 
     const remoteProps = (remoteState && remoteState.properties && typeof remoteState.properties === "object")
-        ? remoteState.properties
+        ? { ...remoteState.properties }
         : {};
-    const remoteExists = Boolean(remoteState && remoteState.exists);
+    if (remoteState && typeof remoteState === "object") {
+        for (const k of ["SHEET_ID", "APP_KEY", "BASE_URL"]) {
+            if (!remoteProps[k] && typeof remoteState[k] === "string" && remoteState[k].trim() !== "") {
+                remoteProps[k] = remoteState[k].trim();
+            }
+        }
+    }
+
+    const definedRemoteKeys = Object.keys(remoteProps).filter(
+        (k) => String(remoteProps[k] ?? "").trim() !== ""
+    );
+    const remoteExists = Boolean(
+        remoteState && (remoteState.exists === true || definedRemoteKeys.length > 0)
+    );
 
     const remoteAppKey = String(remoteProps.APP_KEY || "").trim();
     const localAppKey = String(appEnv.APP_KEY || cfg.appKey || readEnvKey(envPath, "APP_KEY") || "").trim();
     let resolvedAppKey = "";
     let forceAppKey = false;
 
-    if (remoteAppKey) {
+    if (!remoteExists || !remoteAppKey) {
+        if (localAppKey) {
+            resolvedAppKey = localAppKey;
+            forceAppKey = true;
+            if (cfg.appKey !== localAppKey) {
+                cfg.appKey = localAppKey;
+                writeClaspConfig(cfg);
+            }
+            console.log("🔑 Defining Script Properties APP_KEY from local .env.");
+        } else if (autoGenerateKey || isFresh) {
+            resolvedAppKey = generateAppKey();
+            forceAppKey = true;
+            upsertEnvKey(envPath, "APP_KEY", resolvedAppKey);
+            cfg.appKey = resolvedAppKey;
+            writeClaspConfig(cfg);
+            console.log(`🔑 Auto-generated APP_KEY (${maskSecret(resolvedAppKey)}) and saved to .env.`);
+        } else if (!nonInteractive) {
+            console.log("\n🔐 APP_KEY is not defined in Script Properties or .env.");
+            const ans = await askQuestion("Generate a new APP_KEY now? [Y/n]: ");
+            if (!["n", "no"].includes(ans.toLowerCase())) {
+                resolvedAppKey = generateAppKey();
+                forceAppKey = true;
+                upsertEnvKey(envPath, "APP_KEY", resolvedAppKey);
+                cfg.appKey = resolvedAppKey;
+                writeClaspConfig(cfg);
+                console.log(`🔑 Generated APP_KEY (${maskSecret(resolvedAppKey)}) and saved to .env.`);
+            }
+        } else {
+            console.log("⚠️  APP_KEY is not defined in Script Properties or .env (set APP_KEY in .env or GAS_DEPLOY_AUTO_KEY=true).");
+        }
+    } else {
         if (localAppKey && localAppKey !== remoteAppKey && (envSyncPolicy === "overwrite" || isFresh)) {
             resolvedAppKey = localAppKey;
             forceAppKey = true;
@@ -1408,32 +1501,12 @@ async function resolveDeploySyncPlan(cfg, remoteState) {
                 writeClaspConfig(cfg);
             }
         }
-    } else if (localAppKey) {
-        resolvedAppKey = localAppKey;
-        forceAppKey = true;
-        console.log("🔑 Queued local APP_KEY for Script Properties.");
-    } else if (autoGenerateKey || isFresh) {
-        resolvedAppKey = generateAppKey();
-        forceAppKey = true;
-        upsertEnvKey(envPath, "APP_KEY", resolvedAppKey);
-        cfg.appKey = resolvedAppKey;
-        writeClaspConfig(cfg);
-        console.log(`🔑 Auto-generated APP_KEY (${maskSecret(resolvedAppKey)}) and saved to .env.`);
-    } else if (!nonInteractive) {
-        console.log("\n🔐 APP_KEY is not defined in Script Properties or .env.");
-        const ans = await askQuestion("Generate a new APP_KEY now? [Y/n]: ");
-        if (!["n", "no"].includes(ans.toLowerCase())) {
-            resolvedAppKey = generateAppKey();
-            forceAppKey = true;
-            upsertEnvKey(envPath, "APP_KEY", resolvedAppKey);
-            cfg.appKey = resolvedAppKey;
-            writeClaspConfig(cfg);
-            console.log(`🔑 Generated APP_KEY (${maskSecret(resolvedAppKey)}) and saved to .env.`);
-        }
     }
 
     if (resolvedAppKey) {
         appEnv.APP_KEY = resolvedAppKey;
+    } else {
+        delete appEnv.APP_KEY;
     }
 
     const remoteSheetId = String(remoteProps.SHEET_ID || "").trim();
@@ -1441,7 +1514,32 @@ async function resolveDeploySyncPlan(cfg, remoteState) {
     let sheetMode = "keep";
     let customSheetId = "";
 
-    if (remoteSheetId) {
+    if (!remoteExists || !remoteSheetId) {
+        if (localSheetId && sheetPolicy !== "generate" && !isFresh) {
+            sheetMode = "env";
+            console.log(`📄 Defining SHEET_ID from .env: ${localSheetId}`);
+        } else if (sheetPolicy === "ask" && !nonInteractive && !isFresh && remoteExists) {
+            console.log("\n📄 SHEET_ID is not defined yet in Script Properties or .env.");
+            console.log("   [1] Auto-generate a new Google Spreadsheet (default)");
+            console.log("   [2] Enter an existing Google Spreadsheet ID");
+            const choice = await askQuestion("Select SHEET_ID option [1/2] (default: 1): ");
+            if (choice === "2") {
+                const entered = await askQuestion("Enter existing SHEET_ID: ");
+                if (entered) {
+                    sheetMode = "custom";
+                    customSheetId = entered;
+                    upsertEnvKey(envPath, "SHEET_ID", entered);
+                } else {
+                    sheetMode = "generate";
+                }
+            } else {
+                sheetMode = "generate";
+            }
+        } else {
+            sheetMode = "generate";
+            console.log("📄 SHEET_ID not defined in Script Properties/.env; will auto-generate a new Google Spreadsheet.");
+        }
+    } else {
         if (sheetPolicy === "ask" && !nonInteractive) {
             console.log(`\n📄 SHEET_ID is already defined in Script Properties: ${remoteSheetId}`);
             if (localSheetId && localSheetId !== remoteSheetId) {
@@ -1478,7 +1576,7 @@ async function resolveDeploySyncPlan(cfg, remoteState) {
                 console.log(`📄 Updating SHEET_ID from .env: ${localSheetId}`);
             } else {
                 sheetMode = "keep";
-                console.log("⚠️  GAS_DEPLOY_SHEET_MODE=env requested, but .env SHEET_ID is empty. Keeping existing SHEET_ID.");
+                console.log("⚠️  GAS_DEPLOY_SHEET_MODE=env/true requested, but .env SHEET_ID is empty. Keeping existing SHEET_ID.");
             }
         } else if (sheetPolicy === "generate") {
             sheetMode = "generate";
@@ -1487,33 +1585,27 @@ async function resolveDeploySyncPlan(cfg, remoteState) {
             sheetMode = "keep";
             console.log(`🛡️  Keeping existing Script Properties SHEET_ID (${remoteSheetId}).`);
         }
-    } else if (localSheetId && sheetPolicy !== "generate") {
-        sheetMode = "env";
-        console.log(`📄 Using SHEET_ID from .env: ${localSheetId}`);
-    } else if (sheetPolicy === "ask" && !nonInteractive && !isFresh) {
-        console.log("\n📄 SHEET_ID is not defined yet in Script Properties or .env.");
-        console.log("   [1] Auto-generate a new Google Spreadsheet (default)");
-        console.log("   [2] Enter an existing Google Spreadsheet ID");
-        const choice = await askQuestion("Select SHEET_ID option [1/2] (default: 1): ");
-        if (choice === "2") {
-            const entered = await askQuestion("Enter existing SHEET_ID: ");
-            if (entered) {
-                sheetMode = "custom";
-                customSheetId = entered;
-                upsertEnvKey(envPath, "SHEET_ID", entered);
-            } else {
-                sheetMode = "generate";
-            }
-        } else {
-            sheetMode = "generate";
-        }
+    }
+
+    if (sheetMode === "custom" && customSheetId) {
+        appEnv.SHEET_ID = customSheetId;
+    } else if (sheetMode === "env" && localSheetId) {
+        appEnv.SHEET_ID = localSheetId;
     } else {
-        sheetMode = "generate";
+        delete appEnv.SHEET_ID;
+    }
+
+    const resolvedUrl = resolveBaseUrl(appEnv, fallbackUrl);
+    if (resolvedUrl) {
+        appEnv.BASE_URL = resolvedUrl;
+    } else {
+        delete appEnv.BASE_URL;
     }
 
     let envMode = "merge";
     if (!remoteExists) {
         envMode = "overwrite";
+        console.log("⚙️  Script Properties not initialized yet; defining all properties from .env.");
     } else if (envSyncPolicy === "ask") {
         const diff = computeEnvDiff(appEnv, remoteProps);
         if (diff.added.length === 0 && diff.changed.length === 0) {
@@ -1540,7 +1632,7 @@ async function resolveDeploySyncPlan(cfg, remoteState) {
             }
         } else {
             envMode = "keep";
-            console.log("🛡️  Non-interactive mode: keeping existing Script Properties (set GAS_DEPLOY_ENV_SYNC=merge to update).");
+            console.log("🛡️  Non-interactive mode: keeping existing Script Properties (set GAS_DEPLOY_ENV_SYNC=merge/true to update).");
         }
     } else {
         envMode = envSyncPolicy;
@@ -1549,6 +1641,7 @@ async function resolveDeploySyncPlan(cfg, remoteState) {
 
     return {
         appEnv,
+        baseUrl: resolvedUrl,
         envMode,
         sheetMode,
         customSheetId,
@@ -1606,6 +1699,7 @@ async function generateAppKeyCommand() {
 async function pushAndSyncGas() {
     const cfg = readClaspConfig();
     const isForce = flags.includes("-f") || flags.includes("--force");
+    const shouldMigrate = flags.includes("--migrate");
     const shouldSeed = flags.includes("--seed");
     const showSetup = flags.includes("--setup");
 
@@ -1613,63 +1707,77 @@ async function pushAndSyncGas() {
     runClaspArgs(isForce ? ["push", "-f"] : ["push"]);
     syncApiExecutableDeployment(cfg);
 
+    const hasCreds = fs.existsSync(CREDS_FILE);
+    if (shouldMigrate || shouldSeed || hasCreds) {
+        const ready = await setupRemoteCredentials(cfg, false);
+        if (!ready) process.exit(1);
+    }
+
     const remoteState = inspectRemoteWorkspace();
-    const plan = await resolveDeploySyncPlan(cfg, remoteState);
-    const baseUrl = resolveBaseUrl(plan.appEnv, cfg.webAppUrl || "");
+    const plan = await resolveDeploySyncPlan(cfg, remoteState, cfg.webAppUrl || "");
+    const baseUrl = plan.baseUrl;
 
-    const remoteRes = tryClaspRun("setupWorkspace", {
-        env: plan.appEnv,
-        envMode: plan.envMode,
-        sheetMode: plan.sheetMode,
-        customSheetId: plan.customSheetId,
-        appKey: plan.appKey,
-        forceAppKey: plan.forceAppKey,
-        autoGenerateKey: plan.autoGenerateKey,
-        fresh: plan.fresh,
-        migrate: true,
-        seed: shouldSeed,
-        webAppUrl: baseUrl
-    });
-
-    if (remoteRes && !remoteRes.__gasException && remoteRes.status) {
-        const envPath = path.join(ROOT_DIR, ".env");
-        if (remoteRes.SHEET_ID && (remoteRes.generated_sheet || !readEnvKey(envPath, "SHEET_ID"))) {
-            upsertEnvKey(envPath, "SHEET_ID", remoteRes.SHEET_ID);
-        }
-        if (remoteRes.APP_KEY && (remoteRes.generated_app_key || !readEnvKey(envPath, "APP_KEY"))) {
-            upsertEnvKey(envPath, "APP_KEY", remoteRes.APP_KEY);
-        }
-        if (remoteRes.APP_KEY) {
-            cfg.appKey = remoteRes.APP_KEY;
-        }
-        cfg.initialized = true;
-        writeClaspConfig(cfg);
-
-        printRemoteMigration(remoteRes.migration);
-        if (shouldSeed) {
-            printSeederSummary(remoteRes.seeder, "Remote Seeder");
-        }
-        if (remoteRes.first_setup || remoteRes.generated_sheet || remoteRes.generated_app_key || showSetup) {
-            printSetupSummary(remoteRes, baseUrl, true);
-        }
+    if (!fs.existsSync(CREDS_FILE)) {
+        console.log("⚠️  Automatic Script Properties sync skipped because './creds.json' is not configured.");
+        console.log("👉 Run 'gas creds' once to enable automatic .env -> Script Properties sync, or run 'setupWorkspace' manually in GAS Editor.");
+        printManualSetupReminder(baseUrl);
         return;
     }
 
-    if (!cfg.initialized || showSetup) {
-        printManualSetupReminder(baseUrl);
-        cfg.initialized = true;
-        writeClaspConfig(cfg);
+    console.log("☁️  Syncing Script Properties to Google Apps Script...");
+    const remoteRes = tryClaspRun(
+        "setupWorkspace",
+        {
+            env: plan.appEnv,
+            envMode: plan.envMode,
+            sheetMode: plan.sheetMode,
+            customSheetId: plan.customSheetId,
+            appKey: plan.appKey,
+            forceAppKey: plan.forceAppKey,
+            autoGenerateKey: plan.autoGenerateKey,
+            fresh: plan.fresh,
+            migrate: true,
+            seed: shouldSeed,
+            webAppUrl: baseUrl
+        },
+        true
+    );
+
+    if (!remoteRes || remoteRes.__gasException || !remoteRes.status) {
+        console.error("❌ Failed to sync Script Properties on Google Apps Script. Ensure 'gas creds' is configured and an API Executable deployment is published.");
+        process.exit(1);
+    }
+
+    const envPath = path.join(ROOT_DIR, ".env");
+    if (remoteRes.SHEET_ID && (remoteRes.generated_sheet || !readEnvKey(envPath, "SHEET_ID"))) {
+        upsertEnvKey(envPath, "SHEET_ID", remoteRes.SHEET_ID);
+    }
+    if (remoteRes.APP_KEY && (remoteRes.generated_app_key || !readEnvKey(envPath, "APP_KEY"))) {
+        upsertEnvKey(envPath, "APP_KEY", remoteRes.APP_KEY);
+    }
+    if (remoteRes.APP_KEY) {
+        cfg.appKey = remoteRes.APP_KEY;
+    }
+    cfg.initialized = true;
+    writeClaspConfig(cfg);
+
+    printRemoteMigration(remoteRes.migration);
+    if (shouldSeed) {
+        printSeederSummary(remoteRes.seeder, "Remote Seeder");
+    }
+    if (remoteRes.first_setup || remoteRes.generated_sheet || remoteRes.generated_app_key || showSetup) {
+        printSetupSummary(remoteRes, baseUrl, true);
     }
 }
 
 async function deployGasWebApp(description) {
     const cfg = readClaspConfig();
     const desc = (description || "Deploy via GAS CLI").trim();
-    const showSetup = flags.includes("--setup");
     const shouldMigrate = flags.includes("--migrate");
     const shouldSeed = flags.includes("--seed");
 
-    if (shouldMigrate || shouldSeed) {
+    const hasCreds = fs.existsSync(CREDS_FILE);
+    if (shouldMigrate || shouldSeed || hasCreds) {
         const ready = await setupRemoteCredentials(cfg, false);
         if (!ready) process.exit(1);
     }
@@ -1680,15 +1788,15 @@ async function deployGasWebApp(description) {
 
     const existing = resolveWebAppDeployment(cfg);
     const deployArgs = existing
-        ? ["clasp", "deploy", "-i", existing.deploymentId, "-d", desc]
-        : ["clasp", "deploy", "-d", desc];
+        ? ["deploy", "-i", existing.deploymentId, "-d", desc]
+        : ["deploy", "-d", desc];
 
     console.log(existing
         ? `🔄 Updating Web App deployment (${existing.deploymentId})...`
         : "🚀 Creating new Web App deployment...");
 
     let deploymentId = existing?.deploymentId || "";
-    const deployProc = spawnBinSync("npx", deployArgs, {
+    const deployProc = execClaspSync(deployArgs, {
         encoding: "utf8",
         stdio: ["ignore", "pipe", "pipe"]
     });
@@ -1719,13 +1827,21 @@ async function deployGasWebApp(description) {
     syncApiExecutableDeployment(cfg);
 
     const remoteState = inspectRemoteWorkspace();
-    const plan = await resolveDeploySyncPlan(cfg, remoteState);
-    const baseUrl = resolveBaseUrl(plan.appEnv, webAppUrl);
+    const plan = await resolveDeploySyncPlan(cfg, remoteState, webAppUrl);
+    const baseUrl = plan.baseUrl;
 
     if (baseUrl !== webAppUrl) {
         console.log(`🔗 Base URL   : ${baseUrl}`);
     }
 
+    if (!fs.existsSync(CREDS_FILE)) {
+        console.log("⚠️  Automatic Script Properties sync skipped because './creds.json' is not configured.");
+        console.log("👉 Run 'gas creds' once to enable automatic .env -> Script Properties sync, or run 'setupWorkspace' manually in GAS Editor.");
+        printManualSetupReminder(baseUrl);
+        return;
+    }
+
+    console.log("☁️  Syncing Script Properties to Google Apps Script...");
     const bootRes = tryClaspRun(
         "setupWorkspace",
         {
@@ -1741,42 +1857,34 @@ async function deployGasWebApp(description) {
             migrate: shouldMigrate,
             seed: shouldSeed
         },
-        shouldMigrate || shouldSeed
+        true
     );
 
-    if (bootRes && bootRes.__gasException) {
+    if (!bootRes || bootRes.__gasException || !bootRes.status) {
+        console.error("❌ Failed to sync Script Properties on Google Apps Script. Ensure 'gas creds' is configured and an API Executable deployment is published.");
         process.exit(1);
     }
 
-    if (bootRes && bootRes.status) {
-        const envPath = path.join(ROOT_DIR, ".env");
-        if (bootRes.SHEET_ID && (bootRes.generated_sheet || !readEnvKey(envPath, "SHEET_ID"))) {
-            upsertEnvKey(envPath, "SHEET_ID", bootRes.SHEET_ID);
-        }
-        if (bootRes.APP_KEY && (bootRes.generated_app_key || !readEnvKey(envPath, "APP_KEY"))) {
-            upsertEnvKey(envPath, "APP_KEY", bootRes.APP_KEY);
-        }
-        if (bootRes.APP_KEY) {
-            cfg.appKey = bootRes.APP_KEY;
-        }
-        cfg.initialized = true;
-        writeClaspConfig(cfg);
-
-        if (shouldMigrate) {
-            printRemoteMigration(bootRes.migration);
-        }
-        if (shouldSeed) {
-            printSeederSummary(bootRes.seeder, "Remote Seeder");
-        }
-        printSetupSummary(bootRes, baseUrl, true);
-        return;
+    const envPath = path.join(ROOT_DIR, ".env");
+    if (bootRes.SHEET_ID && (bootRes.generated_sheet || !readEnvKey(envPath, "SHEET_ID"))) {
+        upsertEnvKey(envPath, "SHEET_ID", bootRes.SHEET_ID);
     }
-
-    if (!cfg.initialized || showSetup) {
-        printManualSetupReminder(baseUrl);
-        cfg.initialized = true;
-        writeClaspConfig(cfg);
+    if (bootRes.APP_KEY && (bootRes.generated_app_key || !readEnvKey(envPath, "APP_KEY"))) {
+        upsertEnvKey(envPath, "APP_KEY", bootRes.APP_KEY);
     }
+    if (bootRes.APP_KEY) {
+        cfg.appKey = bootRes.APP_KEY;
+    }
+    cfg.initialized = true;
+    writeClaspConfig(cfg);
+
+    if (shouldMigrate) {
+        printRemoteMigration(bootRes.migration);
+    }
+    if (shouldSeed) {
+        printSeederSummary(bootRes.seeder, "Remote Seeder");
+    }
+    printSetupSummary(bootRes, baseUrl, true);
 }
 
 function writeSrcFile(relPath, content) {
@@ -1800,29 +1908,32 @@ function createModel(rawName) {
     const modelName = normalizeEntityName(rawName);
     const tableName = pluralizeSnake(toSnakeCase(modelName));
     const content = `class ${modelName} extends Model {
-    // table = "${tableName}";
-    // primaryKey = "id";
-    // timestamps = true;
-    // softDeletes = true;
+    constructor() {
+        super();
+        // this.table = "${tableName}";
+        // this.primaryKey = "id";
+        // this.timestamps = true;
+        // this.softDeletes = true;
 
-    // Define either fillable or guarded (required for mass-assignment):
-    fillable = [
-        "name",
-    ];
+        // Define either fillable or guarded (required for mass-assignment):
+        this.fillable = [
+            "name"
+        ];
 
-    // guarded = [
-    //     "id",
-    // ];
+        // this.guarded = [
+        //     "id"
+        // ];
 
-    // Optional output redaction (independent of fillable/guarded):
-    hidden = [
-        "deleted_at",
-    ];
+        // Optional output redaction (independent of fillable/guarded):
+        this.hidden = [
+            "deleted_at"
+        ];
 
-    casts = {
-        // is_active: "boolean",
-        // metadata: "json",
-    };
+        this.casts = {
+            // is_active: "boolean",
+            // metadata: "json"
+        };
+    }
 
     // parent() {
     //     return this.belongsTo(ParentModel);
@@ -2130,7 +2241,17 @@ function compileViews() {
     const outFile = path.join(SRC_DIR, "core", "CompiledViews.js");
     const lines = [
         "// AUTO-GENERATED BY `gas push` / `gas view:compile` — DO NOT EDIT MANUALLY",
-        "(function () {"
+        "(function () {",
+        '    var root = typeof globalThis !== "undefined" ? globalThis : this;',
+        "    function registerView(name, content) {",
+        '        if (typeof View !== "undefined" && View && typeof View.register === "function") {',
+        "            View.register(name, content);",
+        "        } else {",
+        "            root.__PENDING_COMPILED_VIEWS__ = root.__PENDING_COMPILED_VIEWS__ || [];",
+        "            root.__PENDING_COMPILED_VIEWS__.push({ name: name, content: content });",
+        "        }",
+        "    }",
+        ""
     ];
     let compiledCount = 0;
 
@@ -2147,7 +2268,7 @@ function compileViews() {
                     const rel = path.relative(viewsRoot, fullPath).replace(/\\/g, "/");
                     const viewName = rel.replace(/\.gas\.js$/i, "").replace(/\//g, ".");
                     const html = fs.readFileSync(fullPath, "utf8");
-                    lines.push(`    View.register(${JSON.stringify(viewName)}, ${JSON.stringify(html)});`);
+                    lines.push(`    registerView(${JSON.stringify(viewName)}, ${JSON.stringify(html)});`);
                     compiledCount++;
                 }
             }

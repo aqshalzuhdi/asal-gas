@@ -1,14 +1,25 @@
 const Hash = {
     DEFAULT_ITERATIONS: 30000,
+    MIN_ITERATIONS: 1000,
+    MAX_ITERATIONS: 500000,
     SALT_LENGTH: 16,
     KEY_LENGTH: 32,
+
+    _normalizeIterations: function (rawIterations) {
+        const parsedIter = Number(rawIterations);
+        return Number.isFinite(parsedIter) &&
+            parsedIter >= this.MIN_ITERATIONS &&
+            parsedIter <= this.MAX_ITERATIONS
+            ? Math.floor(parsedIter)
+            : this.DEFAULT_ITERATIONS;
+    },
 
     make: function (password, options = {}) {
         if (password == null || String(password) === "") {
             throw new Error("Password cannot be empty.");
         }
 
-        const iterations = options.iterations || this.DEFAULT_ITERATIONS;
+        const iterations = this._normalizeIterations(options.iterations);
         const saltBytes = this._generateRandomBytes(this.SALT_LENGTH);
         const derivedKeyBytes = this._pbkdf2(String(password), saltBytes, iterations, this.KEY_LENGTH);
 
@@ -27,14 +38,26 @@ const Hash = {
         if (parts.length !== 5 || parts[1] !== "pbkdf2-sha256") {
             return false;
         }
+        if (!parts[3] || !parts[4]) {
+            return false;
+        }
 
         const iterMatch = parts[2].match(/^i=(\d+)$/);
         if (!iterMatch) return false;
 
         try {
             const iterations = parseInt(iterMatch[1], 10);
+            if (!Number.isFinite(iterations) || iterations < this.MIN_ITERATIONS || iterations > this.MAX_ITERATIONS) {
+                return false;
+            }
+
             const saltBytes = Utilities.base64Decode(this._padBase64(parts[3]));
             const expectedHashBytes = Utilities.base64Decode(this._padBase64(parts[4]));
+
+            if (!Array.isArray(saltBytes) || saltBytes.length < 8 ||
+                !Array.isArray(expectedHashBytes) || expectedHashBytes.length < 16) {
+                return false;
+            }
 
             const actualHashBytes = this._pbkdf2(
                 String(password),
@@ -50,15 +73,21 @@ const Hash = {
     },
 
     needsRehash: function (hashedValue, options = {}) {
-        const targetIterations = options.iterations || this.DEFAULT_ITERATIONS;
+        const targetIterations = this._normalizeIterations(options.iterations);
         const parts = String(hashedValue || "").trim().split("$");
 
         if (parts.length !== 5 || parts[1] !== "pbkdf2-sha256") return true;
+        if (!parts[3] || !parts[4]) return true;
 
         const iterMatch = parts[2].match(/^i=(\d+)$/);
         if (!iterMatch) return true;
 
-        return parseInt(iterMatch[1], 10) !== targetIterations;
+        const currentIterations = parseInt(iterMatch[1], 10);
+        if (!Number.isFinite(currentIterations) || currentIterations < this.MIN_ITERATIONS || currentIterations > this.MAX_ITERATIONS) {
+            return true;
+        }
+
+        return currentIterations !== targetIterations;
     },
 
     _padBase64: function (str) {
@@ -75,7 +104,11 @@ const Hash = {
     },
 
     _pbkdf2: function (password, saltBytes, iterations, keyLength) {
-        const passwordBytes = Utilities.newBlob(password).getBytes();
+        if (password == null || String(password) === "" || !Array.isArray(saltBytes) || saltBytes.length === 0 || !Number.isFinite(keyLength) || keyLength <= 0) {
+            return [];
+        }
+
+        const passwordBytes = Utilities.newBlob(String(password)).getBytes();
         const hLen = 32;
         const blocks = Math.ceil(keyLength / hLen);
         let derivedKey = [];
@@ -106,7 +139,9 @@ const Hash = {
     },
 
     _constantTimeEquals: function (a, b) {
-        if (a.length !== b.length) return false;
+        if (!Array.isArray(a) || !Array.isArray(b) || a.length === 0 || a.length !== b.length) {
+            return false;
+        }
         let diff = 0;
         for (let i = 0; i < a.length; i++) {
             diff |= ((a[i] & 0xff) ^ (b[i] & 0xff));

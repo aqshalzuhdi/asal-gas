@@ -195,6 +195,7 @@ var Route = (function () {
 
     function buildFluentBuilder(entryRefs) {
         return {
+            _refs: entryRefs || [],
             name: function (routeAlias) {
                 var alias = String(routeAlias || "").trim();
                 if (alias && entryRefs.length > 0) {
@@ -381,6 +382,9 @@ var Route = (function () {
                 controller: ctrl,
                 method: methodName
             }, routeOptions);
+            if (builder && Array.isArray(builder._refs)) {
+                registeredRefs = registeredRefs.concat(builder._refs);
+            }
             return builder;
         }
 
@@ -418,7 +422,7 @@ var Route = (function () {
             addResRoute(["POST"], cleanBase, "destroy", "delete", null);
         }
 
-        return Route;
+        return buildFluentBuilder(registeredRefs);
     }
 
     function inferControllerSheetLabel(controllerRef) {
@@ -459,6 +463,24 @@ var Route = (function () {
         }
 
         return "-";
+    }
+
+    function parseParamSegmentName(seg) {
+        if (!seg) return null;
+        if (seg.charAt(0) === ":" && seg.length > 1) {
+            return seg.slice(1);
+        }
+        var braceMatch = seg.match(/^\{([a-zA-Z0-9_]+)\}$/);
+        return braceMatch ? braceMatch[1] : null;
+    }
+
+    function countStaticSegments(patternKey) {
+        var segs = patternKey.split("/");
+        var staticCount = 0;
+        for (var i = 0; i < segs.length; i++) {
+            if (!parseParamSegmentName(segs[i])) staticCount++;
+        }
+        return staticCount;
     }
 
     return {
@@ -561,12 +583,14 @@ var Route = (function () {
 
             if (!entries && normalizedRoute !== "") {
                 var actualSegs = normalizedRoute.split("/");
-                var patternKeys = Object.keys(_routes);
+                var patternKeys = Object.keys(_routes).filter(function (k) {
+                    return k.indexOf(":") !== -1 || k.indexOf("{") !== -1;
+                }).sort(function (a, b) {
+                    return countStaticSegments(b) - countStaticSegments(a);
+                });
 
                 for (var pk = 0; pk < patternKeys.length; pk++) {
                     var patternKey = patternKeys[pk];
-                    if (patternKey.indexOf(":") === -1) continue;
-
                     var patternSegs = patternKey.split("/");
                     if (patternSegs.length !== actualSegs.length) continue;
 
@@ -576,9 +600,9 @@ var Route = (function () {
                     for (var s = 0; s < patternSegs.length; s++) {
                         var pSeg = patternSegs[s];
                         var aSeg = actualSegs[s];
+                        var paramName = parseParamSegmentName(pSeg);
 
-                        if (pSeg.charAt(0) === ":") {
-                            var paramName = pSeg.slice(1);
+                        if (paramName) {
                             try {
                                 extracted[paramName] = decodeURIComponent(aSeg);
                             } catch (_) {
@@ -751,8 +775,12 @@ function url(rawPath, queryParams) {
     var baseUrl = "";
 
     try {
-        if (typeof CONFIG !== "undefined" && CONFIG.BASE_URL) {
-            baseUrl = String(CONFIG.BASE_URL).replace(/\/+$/g, "");
+        if (typeof CONFIG !== "undefined") {
+            if (CONFIG.BASE_URL) {
+                baseUrl = String(CONFIG.BASE_URL).trim().replace(/\/+$/g, "");
+            } else if (typeof CONFIG.getOptional === "function") {
+                baseUrl = String(CONFIG.getOptional("BASE_URL", "") || "").trim().replace(/\/+$/g, "");
+            }
         }
     } catch (_) { }
 
@@ -778,9 +806,19 @@ function url(rawPath, queryParams) {
 }
 
 function apiUrl(rawPath, queryParams) {
-    var apiPrefix = (typeof CONFIG !== "undefined" && CONFIG.API_PREFIX !== undefined)
-        ? String(CONFIG.API_PREFIX).trim().replace(/^\/+|\/+$/g, "")
-        : "api";
+    var apiPrefix = "api";
+    try {
+        if (typeof CONFIG !== "undefined") {
+            if (CONFIG.API_PREFIX !== undefined) {
+                apiPrefix = String(CONFIG.API_PREFIX || "").trim().replace(/^\/+|\/+$/g, "");
+            } else if (typeof CONFIG.getOptional === "function") {
+                var raw = String(CONFIG.getOptional("API_PREFIX", "api") || "").trim().replace(/^\/+|\/+$/g, "");
+                var lower = raw.toLowerCase();
+                if (lower === "true" || lower === "1") apiPrefix = "api";
+                else apiPrefix = (lower === "none" || lower === "false" || lower === "0" || raw === "-") ? "" : raw;
+            }
+        }
+    } catch (_) { }
 
     var clean = String(rawPath || "").trim().replace(/^\/+|\/+$/g, "");
     var prefixed = "";
@@ -820,7 +858,7 @@ function route(routeName, params) {
 
 var Middlewares = {
     auth: function (ctx) {
-        var isPostLike = ctx.method !== "GET";
+        var isPostLike = (ctx.method !== "GET" && ctx.method !== "HEAD") || Boolean(ctx.event && ctx.event.postData);
         var authResult = middlewareAuth(ctx.event, isPostLike);
         if (!authResult || !authResult.status) {
             return {
@@ -847,11 +885,21 @@ var Middlewares = {
         var payload = ctx.payload || {};
         var data = (payload.data && typeof payload.data === "object") ? payload.data : payload;
         var params = ctx.params || {};
+        var headers = ctx.headers || {};
 
-        var identifier = data.username || data.email || params.session || payload.session || "global";
+        var headerToken = headers["x-session-key"] || headers["X-SESSION-KEY"] ||
+            headers["authorization"] || headers["Authorization"] || "";
+        var strippedToken = String(headerToken).replace(/^Bearer\s+/i, "").trim();
+        var clientIp = headers["cf-connecting-ip"] || headers["CF-Connecting-IP"] ||
+            String(headers["x-forwarded-for"] || headers["X-Forwarded-For"] || "").split(",")[0].trim();
+        var identifier = data.username || data.email || params.session || payload.session ||
+            (strippedToken ? strippedToken.slice(-48) : (clientIp || "global"));
         var cleanId = String(identifier).toLowerCase().trim().replace(/[^a-z0-9@._-]/g, "_");
         var prefix = typeof CACHE_CONFIG !== "undefined" ? CACHE_CONFIG.PREFIX : "GAS_DB_V1_";
-        var cacheKey = prefix + "THROTTLE_" + ctx._routePath + "_" + cleanId;
+        var routeKey = String((ctx && (ctx._routePath || ctx.route)) || "default")
+            .trim()
+            .replace(/^\/+|\/+$/g, "") || "default";
+        var cacheKey = prefix + "THROTTLE_" + routeKey + "_" + cleanId;
 
         try {
             var cache = CacheService.getScriptCache();
@@ -898,11 +946,14 @@ var Middlewares = {
 
         var params = (ctx && ctx.params) || {};
         var payload = (ctx && ctx.payload) || {};
+        var nestedData = (payload.data && typeof payload.data === "object") ? payload.data : {};
         var headers = (ctx && ctx.headers) || {};
 
         var submittedToken =
             payload._token ||
             payload.csrf_token ||
+            nestedData._token ||
+            nestedData.csrf_token ||
             params._token ||
             params.csrf_token ||
             headers["x-csrf-token"] ||
@@ -947,7 +998,9 @@ var Middlewares = {
 
 function dispatchHttpRequest(e, defaultMethod) {
     var routeName = "";
-    var rawMethod = String(defaultMethod || "GET").toUpperCase();
+    var baseMethod = String(defaultMethod || "GET").toUpperCase();
+    var rawMethod = baseMethod;
+    var isBodyCapable = baseMethod !== "GET" && baseMethod !== "HEAD";
     var action = "";
     var context = null;
 
@@ -961,7 +1014,7 @@ function dispatchHttpRequest(e, defaultMethod) {
             : {};
 
         var rawPayload = {};
-        if (defaultMethod === "POST") {
+        if (isBodyCapable) {
             if (e.postData && e.postData.contents) {
                 var contentType = String(e.postData.type || "").toLowerCase();
                 var trimmedBody = String(e.postData.contents).trim();
@@ -979,18 +1032,33 @@ function dispatchHttpRequest(e, defaultMethod) {
                     }
                 } else if (trimmedBody !== "") {
                     var parsedForm = {};
-                    trimmedBody.split("&").forEach(function (pair) {
-                        if (!pair) return;
-                        var eqIdx = pair.indexOf("=");
-                        var rawK = eqIdx !== -1 ? pair.slice(0, eqIdx) : pair;
-                        var rawV = eqIdx !== -1 ? pair.slice(eqIdx + 1) : "";
-                        var key = decodeURIComponent(rawK.replace(/\+/g, " "));
-                        var val = decodeURIComponent(rawV.replace(/\+/g, " "));
-                        parsedForm[key] = val;
-                        if (rawParams[key] === undefined) {
-                            rawParams[key] = val;
-                        }
-                    });
+                    try {
+                        trimmedBody.split("&").forEach(function (pair) {
+                            if (!pair) return;
+                            var eqIdx = pair.indexOf("=");
+                            var rawK = eqIdx !== -1 ? pair.slice(0, eqIdx) : pair;
+                            var rawV = eqIdx !== -1 ? pair.slice(eqIdx + 1) : "";
+                            var key = decodeURIComponent(rawK.replace(/\+/g, " "));
+                            var val = decodeURIComponent(rawV.replace(/\+/g, " "));
+
+                            if (Object.prototype.hasOwnProperty.call(parsedForm, key)) {
+                                if (!Array.isArray(parsedForm[key])) {
+                                    parsedForm[key] = [parsedForm[key]];
+                                }
+                                parsedForm[key].push(val);
+                            } else {
+                                parsedForm[key] = val;
+                            }
+
+                            if (rawParams[key] === undefined) {
+                                rawParams[key] = parsedForm[key];
+                            }
+                        });
+                    } catch (decodeErr) {
+                        var formErr = new Error("Invalid URL-encoded request body: " + decodeErr.message);
+                        formErr.statusCode = 400;
+                        throw formErr;
+                    }
                     rawPayload = Object.assign({}, rawParams, parsedForm);
                 } else {
                     rawPayload = Object.assign({}, rawParams);
@@ -1000,7 +1068,14 @@ function dispatchHttpRequest(e, defaultMethod) {
             }
         }
 
-        rawMethod = (rawParams._method || rawPayload._method || defaultMethod).toString().toUpperCase();
+        if (baseMethod === "POST") {
+            var reqHeaders = (e.headers && typeof e.headers === "object") ? e.headers : {};
+            var headerOverride = reqHeaders["x-http-method-override"] || reqHeaders["X-HTTP-Method-Override"] || reqHeaders["X-HTTP-METHOD-OVERRIDE"];
+            var spoofedMethod = rawPayload._method || rawParams._method || headerOverride;
+            if (spoofedMethod !== undefined && spoofedMethod !== null && String(spoofedMethod).trim() !== "") {
+                rawMethod = String(spoofedMethod).trim().toUpperCase();
+            }
+        }
 
         if (rawMethod === "OPTIONS") {
             return handleResponse({ status: true, code: 204, message: "OK" }, e, null);
@@ -1016,7 +1091,7 @@ function dispatchHttpRequest(e, defaultMethod) {
         routeName = rawRoute.replace(/^\/+|\/+$/g, "");
 
         var params = sanitizeClientPayload(rawParams);
-        var payload = defaultMethod === "POST"
+        var payload = isBodyCapable
             ? sanitizeClientPayload(rawPayload)
             : {};
 
@@ -1083,6 +1158,10 @@ function dispatchHttpRequest(e, defaultMethod) {
                     if (!mwResp.code) mwResp.code = 401;
                     return handleResponse(mwResp, e, context);
                 }
+            } else {
+                var mwErr = new Error("Middleware '" + mwName + "' is not defined.");
+                mwErr.statusCode = 500;
+                throw mwErr;
             }
         }
 

@@ -15,9 +15,16 @@ class Request {
     }
 
     _bodyData() {
-        if (this.payload && typeof this.payload === "object") {
+        if (this.payload && typeof this.payload === "object" && !Array.isArray(this.payload)) {
             if (this.payload.data && typeof this.payload.data === "object" && !Array.isArray(this.payload.data)) {
-                return this.payload.data;
+                var merged = {};
+                var topKeys = Object.keys(this.payload);
+                for (var i = 0; i < topKeys.length; i++) {
+                    if (topKeys[i] !== "data") {
+                        merged[topKeys[i]] = this.payload[topKeys[i]];
+                    }
+                }
+                return Object.assign(merged, this.payload.data);
             }
             return this.payload;
         }
@@ -29,8 +36,14 @@ class Request {
             route: true,
             session: true,
             _token: true,
+            csrf_token: true,
             _method: true,
-            action: true
+            action: true,
+            with_password: true,
+            make_visible: true,
+            make_hidden: true,
+            with_trashed: true,
+            only_trashed: true
         };
         var merged = {};
         var paramKeys = Object.keys(this.params);
@@ -78,6 +91,10 @@ class Request {
         return Object.prototype.hasOwnProperty.call(this.params, key) && this.params[key] !== undefined
             ? this.params[key]
             : fallback;
+    }
+
+    path() {
+        return this._routePath;
     }
 
     route(key, defaultValue) {
@@ -159,6 +176,16 @@ class Request {
         return match ? match[1].trim() : null;
     }
 
+    sessionKey() {
+        var body = this._bodyData();
+        return this.header("x-session-key") ||
+            this.bearerToken() ||
+            body.session ||
+            this.payload.session ||
+            this.params.session ||
+            null;
+    }
+
     isMethod(verb) {
         return this.method === String(verb || "").trim().toUpperCase();
     }
@@ -168,14 +195,6 @@ class Request {
     }
 
     wantsJson() {
-        var appMode = (typeof CONFIG !== "undefined" && typeof CONFIG.getOptional === "function")
-            ? String(CONFIG.getOptional("APP_MODE", "web") || "web").trim().toLowerCase()
-            : "web";
-
-        if (appMode !== "web") {
-            return true;
-        }
-
         var formatHint = String(this.params.format || this.payload.format || "").trim().toLowerCase();
         if (formatHint === "json") return true;
         if (formatHint === "html") return false;
@@ -183,8 +202,41 @@ class Request {
         if (this.isApi === true) return true;
         if (this.isWeb === true) return false;
 
+        var appMode = "web";
+        if (typeof CONFIG !== "undefined") {
+            if (CONFIG.APP_MODE) {
+                appMode = String(CONFIG.APP_MODE).trim().toLowerCase();
+            } else if (typeof CONFIG.getOptional === "function") {
+                appMode = String(CONFIG.getOptional("APP_MODE", "web") || "web").trim().toLowerCase();
+            }
+        }
+
+        if (appMode !== "web") {
+            return true;
+        }
+
+        var apiPrefix = "api";
+        if (typeof CONFIG !== "undefined") {
+            if (CONFIG.API_PREFIX !== undefined) {
+                apiPrefix = String(CONFIG.API_PREFIX || "").trim().replace(/^\/+|\/+$/g, "").toLowerCase();
+            } else if (typeof CONFIG.getOptional === "function") {
+                var rawPrefix = String(CONFIG.getOptional("API_PREFIX", "api") || "").trim().replace(/^\/+|\/+$/g, "").toLowerCase();
+                apiPrefix = (rawPrefix === "none" || rawPrefix === "false" || rawPrefix === "0" || rawPrefix === "-") ? "" : rawPrefix;
+            }
+        }
+
+        var cleanRoute = String(this._routePath || "").replace(/^\/+|\/+$/g, "").toLowerCase();
+        if (cleanRoute === "api" || cleanRoute.indexOf("api/") === 0 ||
+            (apiPrefix && (cleanRoute === apiPrefix || cleanRoute.indexOf(apiPrefix + "/") === 0))) {
+            return true;
+        }
+
         var accept = String(this.header("accept", "")).toLowerCase();
         if (accept.indexOf("application/json") !== -1 && accept.indexOf("text/html") === -1) {
+            return true;
+        }
+
+        if (this.method !== "GET" && accept.indexOf("text/html") === -1) {
             return true;
         }
 

@@ -17,6 +17,8 @@ function doPost(e) {
 function gasNavigate(req) {
     var request = (req && typeof req === "object") ? req : {};
     var method = String(request.method || "GET").toUpperCase();
+    var isWriteMethod = method !== "GET" && method !== "HEAD" && method !== "OPTIONS";
+    var dispatchMethod = isWriteMethod ? "POST" : "GET";
     var routePath = String(request.route || "").trim().replace(/^\/+|\/+$/g, "");
     var params = Object.assign({}, (request.query && typeof request.query === "object") ? request.query : {});
 
@@ -24,8 +26,11 @@ function gasNavigate(req) {
         params.route = routePath;
     }
 
-    var payloadObj = (request.payload && typeof request.payload === "object") ? request.payload : {};
-    if (method === "POST") {
+    var payloadObj = (request.payload && typeof request.payload === "object") ? Object.assign({}, request.payload) : {};
+    if (isWriteMethod) {
+        if (method !== "POST" && params._method === undefined && payloadObj._method === undefined) {
+            params._method = method;
+        }
         Object.keys(payloadObj).forEach(function (k) {
             if (params[k] === undefined && payloadObj[k] !== null && typeof payloadObj[k] !== "object") {
                 params[k] = payloadObj[k];
@@ -39,13 +44,13 @@ function gasNavigate(req) {
         pathInfo: routePath,
         queryString: "",
         headers: Object.assign({ accept: "text/html,application/xhtml+xml" }, request.headers || {}),
-        postData: method === "POST"
+        postData: isWriteMethod
             ? { contents: JSON.stringify(payloadObj), type: "application/json" }
             : null
     };
 
     try {
-        var output = dispatchHttpRequest(fakeEvent, method);
+        var output = dispatchHttpRequest(fakeEvent, dispatchMethod);
         var html = (output && typeof output.getContent === "function")
             ? output.getContent()
             : (typeof output === "string" ? output : JSON.stringify(output));
@@ -67,11 +72,14 @@ function gasNavigate(req) {
         var errHtml = (errOut && typeof errOut.getContent === "function")
             ? errOut.getContent()
             : JSON.stringify(errOut);
+        var errIsHtml = (errOut && typeof errOut.getMimeType === "function")
+            ? String(errOut.getMimeType()).toUpperCase().indexOf("HTML") !== -1
+            : /^\s*(<!DOCTYPE html|<html)/i.test(errHtml);
 
         return {
             status: false,
             code: (err && err.statusCode) || 500,
-            isHtml: true,
+            isHtml: errIsHtml,
             route: routePath,
             query: {},
             html: errHtml

@@ -25,7 +25,11 @@ var Sanitizer = {
                 var cleanObj = {};
                 Object.keys(node).forEach(function (key) {
                     var lowerKey = String(key).toLowerCase().trim();
-                    if (self.RESTRICTED_KEYS[lowerKey] || /^with\[/.test(lowerKey)) {
+                    if (
+                        self.RESTRICTED_KEYS[lowerKey] ||
+                        /^(with|with_?password|make_?visible)(\[|$)/.test(lowerKey) ||
+                        /^filter\[(with|with_?password|make_?visible)(\]|\[|$)/.test(lowerKey)
+                    ) {
                         return;
                     }
                     cleanObj[key] = deepClean(node[key]);
@@ -133,13 +137,13 @@ var DateHelper = {
         if (seconds < 60) return "Just now";
 
         var minutes = Math.floor(seconds / 60);
-        if (minutes < 60) return minutes + " minutes ago";
+        if (minutes < 60) return minutes + (minutes === 1 ? " minute ago" : " minutes ago");
 
         var hours = Math.floor(minutes / 60);
-        if (hours < 24) return hours + " hours ago";
+        if (hours < 24) return hours + (hours === 1 ? " hour ago" : " hours ago");
 
         var days = Math.floor(hours / 24);
-        if (days < 2) return days + " days ago";
+        if (days < 2) return days === 1 ? "1 day ago" : days + " days ago";
 
         return this.format(date, "D, j F Y H:i:s");
     }
