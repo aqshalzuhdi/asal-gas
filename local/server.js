@@ -60,6 +60,7 @@ function extractStatusCode(output, rawText, isHtml) {
     try {
         const parsed = JSON.parse(rawText);
         if (parsed && typeof parsed.code === "number") return parsed.code;
+        if (parsed && typeof parsed.status_code === "number") return parsed.status_code;
     } catch (_) { }
     return 200;
 }
@@ -69,6 +70,21 @@ if (fs.existsSync(viewsWatchDir)) {
         if (!filename || !/\.gas\.js$/i.test(filename)) return;
         clearTimeout(reloadDebounce);
         reloadDebounce = setTimeout(() => {
+            const fullPath = path.join(viewsWatchDir, filename);
+            if (
+                typeof global.View !== "undefined" &&
+                typeof global.View.register === "function" &&
+                fs.existsSync(fullPath)
+            ) {
+                try {
+                    const viewName = filename
+                        .replace(/\\/g, "/")
+                        .replace(/\.gas\.js$/i, "")
+                        .replace(/\//g, ".");
+                    global.View.register(viewName, fs.readFileSync(fullPath, "utf8"));
+                } catch (_) { }
+            }
+
             for (const client of sseClients) {
                 try {
                     client.write("data: reload\n\n");
@@ -119,7 +135,8 @@ const server = http.createServer((req, res) => {
         query.route = cleanPath;
     }
 
-    if (req.method !== "GET" && req.method !== "POST" && !query._method) {
+    const isReadMethod = req.method === "GET" || req.method === "HEAD";
+    if (!isReadMethod && req.method !== "POST" && !query._method) {
         query._method = req.method;
     }
 
@@ -147,11 +164,18 @@ const server = http.createServer((req, res) => {
             pathInfo: cleanPath,
             queryString: parsedUrl.search.replace(/^\?/, ""),
             headers: req.headers || {},
-            postData: body ? { contents: body, type: req.headers["content-type"] || "application/json" } : null
+            postData: body
+                ? {
+                    name: "postData",
+                    contents: body,
+                    length: Buffer.byteLength(body, "utf8"),
+                    type: req.headers["content-type"] || "application/json"
+                }
+                : null
         };
 
         try {
-            const output = req.method === "GET" ? global.doGet(event) : global.doPost(event);
+            const output = isReadMethod ? global.doGet(event) : global.doPost(event);
             const rawText = typeof output?.getContent === "function" ? output.getContent() : JSON.stringify(output);
             const isHtml = detectHtmlResponse(output, rawText);
             const statusCode = extractStatusCode(output, rawText, isHtml);
@@ -160,7 +184,7 @@ const server = http.createServer((req, res) => {
             res.writeHead(statusCode, {
                 "Content-Type": isHtml ? "text/html; charset=utf-8" : "application/json; charset=utf-8"
             });
-            res.end(finalBody);
+            res.end(req.method === "HEAD" ? undefined : finalBody);
         } catch (err) {
             console.error("[LOCAL SERVER ERROR]", err);
 
@@ -178,12 +202,12 @@ const server = http.createServer((req, res) => {
                 res.writeHead(statusCode, {
                     "Content-Type": isHtml ? "text/html; charset=utf-8" : "application/json; charset=utf-8"
                 });
-                return res.end(finalErrBody);
+                return res.end(req.method === "HEAD" ? undefined : finalErrBody);
             }
 
             const debug = typeof global.isDebugEnabled === "function" && global.isDebugEnabled();
             res.writeHead(500, { "Content-Type": "application/json; charset=utf-8" });
-            res.end(JSON.stringify(
+            res.end(req.method === "HEAD" ? undefined : JSON.stringify(
                 debug
                     ? { status: false, code: 500, error_type: err.name || "Error", message: err.message, stack: String(err.stack || "") }
                     : { status: false, code: 500, message: "Internal server error." }

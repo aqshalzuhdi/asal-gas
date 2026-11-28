@@ -1,3 +1,16 @@
+function _getConfiguredApiPrefix() {
+    var apiPrefix = "api";
+    if (typeof CONFIG !== "undefined") {
+        if (CONFIG.API_PREFIX !== undefined) {
+            apiPrefix = String(CONFIG.API_PREFIX || "").trim().replace(/^\/+|\/+$/g, "").toLowerCase();
+        } else if (typeof CONFIG.getOptional === "function") {
+            var rawPrefix = String(CONFIG.getOptional("API_PREFIX", "api") || "").trim().replace(/^\/+|\/+$/g, "").toLowerCase();
+            apiPrefix = (rawPrefix === "none" || rawPrefix === "false" || rawPrefix === "0" || rawPrefix === "-") ? "" : rawPrefix;
+        }
+    }
+    return apiPrefix;
+}
+
 function isWebRequest(e, context) {
     var ctx = (context && typeof context === "object") ? context : {};
     if (typeof ctx.wantsJson === "function" && ctx.wantsJson()) return false;
@@ -19,9 +32,14 @@ function isWebRequest(e, context) {
     if (ctx.isApi === true) return false;
     if (ctx.isWeb === true) return true;
 
-    var appMode = (typeof CONFIG !== "undefined" && typeof CONFIG.getOptional === "function")
-        ? String(CONFIG.getOptional("APP_MODE", "web") || "web").trim().toLowerCase()
-        : "web";
+    var appMode = "web";
+    if (typeof CONFIG !== "undefined") {
+        if (CONFIG.APP_MODE) {
+            appMode = String(CONFIG.APP_MODE).trim().toLowerCase();
+        } else if (typeof CONFIG.getOptional === "function") {
+            appMode = String(CONFIG.getOptional("APP_MODE", "web") || "web").trim().toLowerCase();
+        }
+    }
 
     if (appMode !== "web") {
         return false;
@@ -29,9 +47,14 @@ function isWebRequest(e, context) {
 
     var rawRoute = typeof ctx.path === "function"
         ? ctx.path()
-        : (ctx.route || params.route || (e && e.pathInfo) || "");
+        : (typeof ctx.route === "function"
+            ? ctx.route()
+            : (ctx.route || params.route || (e && e.pathInfo) || ""));
     var route = String(rawRoute).replace(/^\/+|\/+$/g, "").toLowerCase();
-    if (route === "api" || route.indexOf("api/") === 0) {
+
+    var apiPrefix = _getConfiguredApiPrefix();
+    if (route === "api" || route.indexOf("api/") === 0 ||
+        (apiPrefix && (route === apiPrefix || route.indexOf(apiPrefix + "/") === 0))) {
         return false;
     }
 
@@ -53,10 +76,27 @@ function isWebRequest(e, context) {
 }
 
 function _buildGasClientRuntimeScript() {
+    var apiPrefixJson = JSON.stringify(_getConfiguredApiPrefix());
+    var configuredBaseUrl = "";
+    try {
+        if (typeof CONFIG !== "undefined") {
+            if (CONFIG.BASE_URL) {
+                configuredBaseUrl = String(CONFIG.BASE_URL).trim();
+            } else if (typeof CONFIG.getOptional === "function") {
+                configuredBaseUrl = String(CONFIG.getOptional("BASE_URL", "") || "").trim();
+            }
+        }
+    } catch (_) { }
+    var baseUrlJson = JSON.stringify(configuredBaseUrl);
+
     return '<script data-asal-gas-runtime="1">' +
         '(function(){' +
         'if(window.__ASAL_GAS_RUNTIME__)return;' +
         'window.__ASAL_GAS_RUNTIME__=true;' +
+        'var apiPrefix=' + apiPrefixJson + ';' +
+        'var configuredBaseUrl=' + baseUrlJson + ';' +
+        'var configuredBaseOrigin="";' +
+        'try{if(configuredBaseUrl)configuredBaseOrigin=new URL(configuredBaseUrl,window.location.href).origin;}catch(_){}' +
         'var hasGas=typeof window.google!=="undefined"&&window.google.script&&window.google.script.run;' +
         'var progressTimer=null;' +
 
@@ -115,6 +155,10 @@ function _buildGasClientRuntimeScript() {
             'if(!trimmed||trimmed.charAt(0)==="#"||/^(javascript|mailto|tel):/i.test(trimmed))return null;' +
             'var parsed;' +
             'try{parsed=new URL(trimmed,window.location.href);}catch(_){return null;}' +
+            'var isSameFrameOrigin=parsed.origin===window.location.origin;' +
+            'var isConfiguredAppOrigin=Boolean(configuredBaseOrigin&&parsed.origin===configuredBaseOrigin);' +
+            'var isGasExecOrigin=/^https:\\/\\/script\\.google\\.com$/i.test(parsed.origin)&&/\\/(exec|dev)$/i.test(parsed.pathname);' +
+            'if(!isSameFrameOrigin&&!isConfiguredAppOrigin&&!isGasExecOrigin)return null;' +
             'var query={};' +
             'parsed.searchParams.forEach(function(v,k){query[k]=v;});' +
             'var routePath="";' +
@@ -123,9 +167,10 @@ function _buildGasClientRuntimeScript() {
                 'delete query.route;' +
             '}else{' +
                 'var cleanPath=parsed.pathname.replace(/^\\/+|\\/+$/g,"");' +
-                'if(!/\\/(exec|dev)$/i.test(cleanPath))routePath=cleanPath;' +
+                'if(!/(\\/|^)(exec|dev|userCodeAppPanel)$/i.test(cleanPath))routePath=cleanPath;' +
             '}' +
-            'if(routePath==="api"||routePath.indexOf("api/")===0)return null;' +
+            'var lowerRoute=routePath.toLowerCase();' +
+            'if(lowerRoute==="api"||lowerRoute.indexOf("api/")===0||(apiPrefix&&(lowerRoute===apiPrefix||lowerRoute.indexOf(apiPrefix+"/")===0)))return null;' +
             'return{route:routePath,query:query};' +
         '}' +
 
@@ -133,11 +178,30 @@ function _buildGasClientRuntimeScript() {
             'if(!nextHead||!document.head)return;' +
             'var oldManaged=document.head.querySelectorAll("[data-asal-gas-head]");' +
             'for(var i=0;i<oldManaged.length;i++)oldManaged[i].remove();' +
-            'var nextNodes=nextHead.querySelectorAll("style,link[rel=\'stylesheet\']");' +
+            'var existingSrcs={};' +
+            'var curScripts=document.head.querySelectorAll("script[src]");' +
+            'for(var c=0;c<curScripts.length;c++)existingSrcs[curScripts[c].getAttribute("src")]=true;' +
+            'var nextNodes=nextHead.querySelectorAll("style,link[rel=\'stylesheet\'],script");' +
             'for(var j=0;j<nextNodes.length;j++){' +
-                'var clone=nextNodes[j].cloneNode(true);' +
-                'clone.setAttribute("data-asal-gas-head","1");' +
-                'document.head.appendChild(clone);' +
+                'var node=nextNodes[j];' +
+                'if(node.tagName==="SCRIPT"){' +
+                    'if(node.hasAttribute("data-asal-gas-runtime"))continue;' +
+                    'var src=node.getAttribute("src");' +
+                    'if(src&&existingSrcs[src])continue;' +
+                    'var hs=document.createElement("script");' +
+                    'hs.async=false;' +
+                    'for(var a=0;a<node.attributes.length;a++){' +
+                        'var attr=node.attributes[a];' +
+                        'hs.setAttribute(attr.name,attr.value);' +
+                    '}' +
+                    'hs.setAttribute("data-asal-gas-head","1");' +
+                    'if(!src)hs.textContent=node.textContent;' +
+                    'document.head.appendChild(hs);' +
+                '}else{' +
+                    'var clone=node.cloneNode(true);' +
+                    'clone.setAttribute("data-asal-gas-head","1");' +
+                    'document.head.appendChild(clone);' +
+                '}' +
             '}' +
         '}' +
 
@@ -154,6 +218,7 @@ function _buildGasClientRuntimeScript() {
                 'for(var i=0;i<scripts.length;i++){' +
                     'if(scripts[i].hasAttribute("data-asal-gas-runtime")){scripts[i].remove();continue;}' +
                     'var s=document.createElement("script");' +
+                    's.async=false;' +
                     'for(var a=0;a<scripts[i].attributes.length;a++){' +
                         'var attr=scripts[i].attributes[a];' +
                         's.setAttribute(attr.name,attr.value);' +
@@ -173,7 +238,7 @@ function _buildGasClientRuntimeScript() {
             '}' +
         '}' +
 
-        'function navigateViaGas(method,routePath,queryObj,payloadObj,pushHistory){' +
+        'function navigateViaGas(method,routePath,queryObj,payloadObj,pushHistory,disabledBtns){' +
             'startLoading();' +
             'window.google.script.run' +
                 '.withSuccessHandler(function(res){' +
@@ -187,6 +252,7 @@ function _buildGasClientRuntimeScript() {
                 '})' +
                 '.withFailureHandler(function(err){' +
                     'stopLoading();' +
+                    'if(disabledBtns){for(var b=0;b<disabledBtns.length;b++)disabledBtns[b].disabled=false;}' +
                     'alert("Failed to load page: "+(err&&err.message?err.message:String(err)));' +
                 '})' +
                 '.gasNavigate({method:method,route:routePath,query:queryObj||{},payload:payloadObj||{}});' +
@@ -204,7 +270,7 @@ function _buildGasClientRuntimeScript() {
             'var target=parseTargetUrl(link.getAttribute("href"));' +
             'if(!target)return;' +
             'e.preventDefault();' +
-            'navigateViaGas("GET",target.route,target.query,null,true);' +
+            'navigateViaGas("GET",target.route,target.query,null,true,null);' +
         '});' +
 
         'document.addEventListener("submit",function(e){' +
@@ -226,7 +292,7 @@ function _buildGasClientRuntimeScript() {
             'var btns=form.querySelectorAll("button[type=\'submit\'],input[type=\'submit\']");' +
             'for(var i=0;i<btns.length;i++)btns[i].disabled=true;' +
             'var method=String(form.getAttribute("method")||"POST").toUpperCase();' +
-            'navigateViaGas(method,target.route,target.query,payload,false);' +
+            'navigateViaGas(method,target.route,target.query,payload,false,btns);' +
         '});' +
 
         'if(window.google.script.history&&typeof window.google.script.history.setChangeHandler==="function"){' +
@@ -235,7 +301,7 @@ function _buildGasClientRuntimeScript() {
                 'var params=Object.assign({},loc.parameter||{});' +
                 'var routePath=String(params.route||"").replace(/^\\/+|\\/+$/g,"");' +
                 'delete params.route;' +
-                'navigateViaGas("GET",routePath,params,null,false);' +
+                'navigateViaGas("GET",routePath,params,null,false,null);' +
             '});' +
         '}' +
         '})();' +
@@ -250,7 +316,9 @@ function createHtmlOutputSafe(html, statusCode) {
 
         if (enhancedContent.indexOf("data-asal-gas-runtime") === -1) {
             if (/<\/body>/i.test(enhancedContent)) {
-                enhancedContent = enhancedContent.replace(/<\/body>/i, runtimeScript + "</body>");
+                enhancedContent = enhancedContent.replace(/<\/body>/i, function () {
+                    return runtimeScript + "</body>";
+                });
             } else {
                 enhancedContent += runtimeScript;
             }
@@ -291,7 +359,7 @@ function formatErrorResponse(err, statusCode, fallbackMessage, context) {
         Logger.log("[ERROR " + code + "] " + rawMessage + (err && err.stack ? "\n" + err.stack : ""));
     }
 
-    if (isDebugEnabled()) {
+    if (typeof isDebugEnabled === "function" && isDebugEnabled()) {
         var debugPayload = {
             _isException: true,
             status: false,
@@ -351,8 +419,19 @@ function formatErrorResponse(err, statusCode, fallbackMessage, context) {
 }
 
 function renderErrorHtml(errorPayload, isException) {
+    var esc = typeof escapeHtml === "function"
+        ? escapeHtml
+        : function (val) {
+            return String(val == null ? "" : val)
+                .replace(/&/g, "&amp;")
+                .replace(/</g, "&lt;")
+                .replace(/>/g, "&gt;")
+                .replace(/"/g, "&quot;")
+                .replace(/'/g, "&#39;");
+        };
+
     var code = Number(errorPayload && errorPayload.code) || 500;
-    var showDiagnostics = Boolean(isException) && isDebugEnabled();
+    var showDiagnostics = Boolean(isException) && (typeof isDebugEnabled === "function" && isDebugEnabled());
     var appName = (typeof CONFIG !== "undefined" && typeof CONFIG.getOptional === "function")
         ? String(CONFIG.getOptional("APP_NAME", "Asal-GAS"))
         : "Asal-GAS";
@@ -367,11 +446,11 @@ function renderErrorHtml(errorPayload, isException) {
         bodyHtml =
             '<div class="card">' +
                 '<div class="header">' +
-                    '<span class="badge">HTTP ' + escapeHtml(code) + '</span>' +
-                    (errorPayload.error_type ? '<span class="type">' + escapeHtml(errorPayload.error_type) + '</span>' : '') +
+                    '<span class="badge">HTTP ' + esc(code) + '</span>' +
+                    (errorPayload.error_type ? '<span class="type">' + esc(errorPayload.error_type) + '</span>' : '') +
                 '</div>' +
-                '<h1 class="msg">' + escapeHtml(errorPayload.message || "Internal server error.") + '</h1>' +
-                (validationJson ? '<h3>Details</h3><pre>' + escapeHtml(validationJson) + '</pre>' : '') +
+                '<h1 class="msg">' + esc(errorPayload.message || "Internal server error.") + '</h1>' +
+                (validationJson ? '<h3>Details</h3><pre>' + esc(validationJson) + '</pre>' : '') +
                 (isException ? '<p class="muted">Enable <code>APP_DEBUG=true</code> to inspect full error diagnostics.</p>' : '') +
             '</div>';
     } else {
@@ -384,19 +463,19 @@ function renderErrorHtml(errorPayload, isException) {
         bodyHtml =
             '<div class="card">' +
                 '<div class="header">' +
-                    '<span class="badge">HTTP ' + escapeHtml(code) + '</span>' +
-                    '<span class="type">' + escapeHtml(errorPayload.error_type || "Error") + '</span>' +
+                    '<span class="badge">HTTP ' + esc(code) + '</span>' +
+                    '<span class="type">' + esc(errorPayload.error_type || "Error") + '</span>' +
                 '</div>' +
-                '<h1 class="msg">' + escapeHtml(errorPayload.message || "Unexpected error") + '</h1>' +
+                '<h1 class="msg">' + esc(errorPayload.message || "Unexpected error") + '</h1>' +
                 '<div class="meta">' +
-                    '<div><strong>Method:</strong> ' + escapeHtml(ctx.method || "-") + '</div>' +
-                    '<div><strong>Route:</strong> /' + escapeHtml(ctx.route || "") + '</div>' +
-                    '<div><strong>Action:</strong> ' + escapeHtml(ctx.action || "-") + '</div>' +
-                    (loc.file ? '<div><strong>Location:</strong> ' + escapeHtml(loc.file + (loc.line ? ":" + loc.line : "")) + '</div>' : '') +
+                    '<div><strong>Method:</strong> ' + esc(ctx.method || "-") + '</div>' +
+                    '<div><strong>Route:</strong> /' + esc(ctx.route || "") + '</div>' +
+                    '<div><strong>Action:</strong> ' + esc(ctx.action || "-") + '</div>' +
+                    (loc.file ? '<div><strong>Location:</strong> ' + esc(loc.file + (loc.line ? ":" + loc.line : "")) + '</div>' : '') +
                 '</div>' +
-                (detailsJson ? '<h3>Details</h3><pre>' + escapeHtml(detailsJson) + '</pre>' : '') +
-                (extraDebugJson ? '<h3>Debug Info</h3><pre>' + escapeHtml(extraDebugJson) + '</pre>' : '') +
-                (stackText ? '<h3>Stack Trace</h3><pre>' + escapeHtml(stackText) + '</pre>' : '') +
+                (detailsJson ? '<h3>Details</h3><pre>' + esc(detailsJson) + '</pre>' : '') +
+                (extraDebugJson ? '<h3>Debug Info</h3><pre>' + esc(extraDebugJson) + '</pre>' : '') +
+                (stackText ? '<h3>Stack Trace</h3><pre>' + esc(stackText) + '</pre>' : '') +
             '</div>';
     }
 
@@ -404,8 +483,8 @@ function renderErrorHtml(errorPayload, isException) {
         '<!DOCTYPE html><html lang="en"><head>' +
         '<meta charset="utf-8">' +
         '<meta name="viewport" content="width=device-width, initial-scale=1">' +
-        '<meta name="http-status" content="' + escapeHtml(code) + '">' +
-        '<title>' + escapeHtml(title) + '</title>' +
+        '<meta name="http-status" content="' + esc(code) + '">' +
+        '<title>' + esc(title) + '</title>' +
         '<style>' +
             'body{font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;background:#0f172a;color:#e2e8f0;margin:0;padding:24px;}' +
             '.card{max-width:960px;margin:0 auto;background:#1e293b;border:1px solid #334155;border-radius:10px;padding:24px;box-shadow:0 10px 30px rgba(0,0,0,.35);}' +
@@ -487,16 +566,25 @@ function handleResponse(responseObject, e, context) {
             return renderErrorHtml(cleaned, isCaughtException);
         }
 
-        return ContentService.createTextOutput(JSON.stringify(cleaned))
+        var errStatusCode = Number(cleaned.code) || 400;
+        var errOut = ContentService.createTextOutput(JSON.stringify(cleaned))
             .setMimeType(ContentService.MimeType.JSON);
+        errOut._statusCode = errStatusCode;
+        return errOut;
     }
 
     if (typeof responseObject === "string" && webMode) {
         return createHtmlOutputSafe(responseObject, 200);
     }
 
-    return ContentService.createTextOutput(JSON.stringify(responseObject))
+    var normalizedPayload = responseObject === undefined ? null : responseObject;
+    var okStatusCode = (normalizedPayload && typeof normalizedPayload === "object" && typeof normalizedPayload.code === "number")
+        ? normalizedPayload.code
+        : 200;
+    var jsonOut = ContentService.createTextOutput(JSON.stringify(normalizedPayload))
         .setMimeType(ContentService.MimeType.JSON);
+    jsonOut._statusCode = okStatusCode;
+    return jsonOut;
 }
 
 function handleHttpError(err, e, context) {

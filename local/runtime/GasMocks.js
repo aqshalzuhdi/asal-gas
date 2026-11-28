@@ -8,6 +8,10 @@ const SRC_DIR = path.resolve(__dirname, "../../src");
 const DB_FILE = path.join(STORAGE_DIR, "db.json");
 const PROPS_FILE = path.join(STORAGE_DIR, "properties.json");
 
+function generateDefaultAppKey() {
+    return "base64:" + crypto.randomBytes(32).toString("base64");
+}
+
 function ensureStorage() {
     if (!fs.existsSync(STORAGE_DIR)) fs.mkdirSync(STORAGE_DIR, { recursive: true });
     if (!fs.existsSync(DB_FILE)) {
@@ -17,13 +21,13 @@ function ensureStorage() {
         fs.writeFileSync(PROPS_FILE, JSON.stringify({
             SHEET_ID: "local-dev-sheet-id",
             BASE_URL: "http://localhost:3000",
-            APP_KEY: crypto.randomBytes(32).toString("hex")
+            APP_KEY: generateDefaultAppKey()
         }, null, 2));
     } else {
         try {
             const current = JSON.parse(fs.readFileSync(PROPS_FILE, "utf8"));
             if (!current.APP_KEY || String(current.APP_KEY).trim() === "") {
-                current.APP_KEY = crypto.randomBytes(32).toString("hex");
+                current.APP_KEY = generateDefaultAppKey();
                 fs.writeFileSync(PROPS_FILE, JSON.stringify(current, null, 2));
             }
         } catch (_) { }
@@ -176,6 +180,9 @@ class SheetMock {
     insertColumnAfter(afterCol1Based) {
         const rows = this._rows();
         for (let r = 0; r < rows.length; r++) {
+            while (rows[r].length < afterCol1Based) {
+                rows[r].push("");
+            }
             rows[r].splice(afterCol1Based, 0, "");
         }
         this._save(rows);
@@ -184,7 +191,9 @@ class SheetMock {
     deleteColumn(col1Based) {
         const rows = this._rows();
         for (let r = 0; r < rows.length; r++) {
-            rows[r].splice(col1Based - 1, 1);
+            if (rows[r].length >= col1Based) {
+                rows[r].splice(col1Based - 1, 1);
+            }
         }
         this._save(rows);
     }
@@ -451,7 +460,7 @@ function installGasGlobals() {
             const method = String(params.method || "get").toUpperCase();
             const headers = Object.assign({}, params.headers || {});
             const redirect = params.followRedirects === false ? "manual" : "follow";
-            let body = null;
+            let bodyBuffer = null;
 
             if (params.contentType) {
                 headers["Content-Type"] = params.contentType;
@@ -459,18 +468,20 @@ function installGasGlobals() {
 
             if (params.payload !== undefined && params.payload !== null) {
                 if (typeof params.payload === "string") {
-                    body = params.payload;
+                    bodyBuffer = Buffer.from(params.payload, "utf8");
                 } else if (Array.isArray(params.payload)) {
-                    body = fromSignedBytes(params.payload).toString("utf8");
+                    bodyBuffer = fromSignedBytes(params.payload);
+                } else if (Buffer.isBuffer(params.payload)) {
+                    bodyBuffer = params.payload;
                 } else if (typeof params.payload === "object") {
                     const hasContentType = Object.keys(headers).some(
                         (k) => k.toLowerCase() === "content-type"
                     );
                     if (!hasContentType) {
                         headers["Content-Type"] = "application/x-www-form-urlencoded";
-                        body = new URLSearchParams(params.payload).toString();
+                        bodyBuffer = Buffer.from(new URLSearchParams(params.payload).toString(), "utf8");
                     } else {
-                        body = JSON.stringify(params.payload);
+                        bodyBuffer = Buffer.from(JSON.stringify(params.payload), "utf8");
                     }
                 }
             }
@@ -485,7 +496,7 @@ function installGasGlobals() {
                             signal: AbortSignal.timeout(15000)
                         };
                         if (process.env.__GAS_HAS_BODY === "1") {
-                            opts.body = process.env.__GAS_BODY;
+                            opts.body = Buffer.from(process.env.__GAS_BODY_B64 || "", "base64");
                         }
                         const res = await fetch(process.env.__GAS_URL, opts);
                         const text = await res.text();
@@ -515,8 +526,8 @@ function installGasGlobals() {
                     __GAS_METHOD: method,
                     __GAS_HEADERS: JSON.stringify(headers),
                     __GAS_REDIRECT: redirect,
-                    __GAS_HAS_BODY: body !== null ? "1" : "0",
-                    __GAS_BODY: body !== null ? String(body) : ""
+                    __GAS_HAS_BODY: bodyBuffer !== null ? "1" : "0",
+                    __GAS_BODY_B64: bodyBuffer !== null ? bodyBuffer.toString("base64") : ""
                 })
             });
 

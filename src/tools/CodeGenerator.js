@@ -111,9 +111,10 @@ var CodeGenerator = {
 
     _prepareModelFile: function (rawName) {
         var entityPascal = this._resolveBaseEntity(rawName);
+        var tableName = this._pluralizeSnake(this._toSnakeCase(entityPascal));
         return {
             name: entityPascal,
-            source: this._buildModelTemplate(entityPascal),
+            source: this._buildModelTemplate(entityPascal, tableName),
             meta: { model: entityPascal }
         };
     },
@@ -184,26 +185,44 @@ var CodeGenerator = {
         };
     },
 
-    _buildModelTemplate: function (modelName) {
+    _buildModelTemplate: function (modelName, tableName) {
+        var resolvedTable = tableName || this._pluralizeSnake(this._toSnakeCase(modelName));
         return [
             'class ' + modelName + ' extends Model {',
-            '    // Define either fillable or guarded (required):',
-            '    fillable = [',
-            '        "name"',
-            '    ];',
+            '    constructor() {',
+            '        super();',
+            '        // this.table = "' + resolvedTable + '";',
+            '        // this.primaryKey = "id";',
+            '        // this.timestamps = true;',
+            '        // this.softDeletes = true;',
             '',
-            '    // guarded = [',
-            '    //     "id"',
-            '    // ];',
+            '        // Define either fillable or guarded (required for mass-assignment):',
+            '        this.fillable = [',
+            '            "name"',
+            '        ];',
             '',
-            '    // Optional output redaction:',
-            '    hidden = [',
-            '        "deleted_at"',
-            '    ];',
+            '        // this.guarded = [',
+            '        //     "id"',
+            '        // ];',
             '',
-            '    casts = {',
-            '        //',
-            '    };',
+            '        // Optional output redaction (independent of fillable/guarded):',
+            '        this.hidden = [',
+            '            "deleted_at"',
+            '        ];',
+            '',
+            '        this.casts = {',
+            '            // is_active: "boolean",',
+            '            // metadata: "json"',
+            '        };',
+            '    }',
+            '',
+            '    // parent() {',
+            '    //     return this.belongsTo(ParentModel);',
+            '    // }',
+            '',
+            '    // items() {',
+            '    //     return this.hasMany(ItemModel);',
+            '    // }',
             '}',
             ''
         ].join("\n");

@@ -1,5 +1,6 @@
 var Seeder = {
     _registry: {},
+    _activeStack: [],
 
     register: function (seederName, definition) {
         if (!seederName || !definition || typeof definition.run !== "function") {
@@ -44,46 +45,73 @@ var Seeder = {
         var results = [];
         var self = this;
 
-        for (var i = 0; i < list.length; i++) {
-            var name = list[i];
-            var instance = this._registry[name];
-            if (!instance) {
-                throw new Error("Seeder '" + name + "' is not registered.");
-            }
+        var isRootCall = this._activeStack.length === 0;
+        var hasGlobalCreate = isRootCall && typeof create === "function";
+        var originalCreate = hasGlobalCreate ? create : null;
+        var hasGlobalBulkCreate = isRootCall && typeof bulkCreate === "function";
+        var originalBulkCreate = hasGlobalBulkCreate ? bulkCreate : null;
 
-            if (typeof instance.call !== "function") {
-                instance.call = function (subSeeders) {
-                    return self.call(subSeeders);
-                };
-            }
-
-            var trackedCounts = {};
-            var hasGlobalCreate = typeof create === "function";
-            var originalCreate = hasGlobalCreate ? create : null;
-
-            if (hasGlobalCreate) {
-                create = function (sheetName, params) {
-                    var createRes = originalCreate.apply(this, arguments);
-                    if (createRes && createRes.status !== false && sheetName) {
-                        trackedCounts[sheetName] = (trackedCounts[sheetName] || 0) + 1;
-                    }
-                    return createRes;
-                };
-            }
-
-            var rawRes;
-            try {
-                Logger.log("Seeding: " + name);
-                rawRes = instance.run();
-                Logger.log("Seeded:  " + name);
-            } finally {
-                if (hasGlobalCreate) {
-                    create = originalCreate;
+        if (hasGlobalCreate) {
+            create = function (sheetName, params) {
+                var createRes = originalCreate.apply(this, arguments);
+                if (createRes && createRes.status !== false && sheetName && self._activeStack.length > 0) {
+                    var activeCounts = self._activeStack[self._activeStack.length - 1];
+                    activeCounts[sheetName] = (activeCounts[sheetName] || 0) + 1;
                 }
-            }
+                return createRes;
+            };
+        }
 
-            var normalized = this._normalizeResult(rawRes, trackedCounts);
-            results.push({ seeder: name, result: normalized });
+        if (hasGlobalBulkCreate) {
+            bulkCreate = function (sheetName, payloadOrRecords) {
+                var bulkRes = originalBulkCreate.apply(this, arguments);
+                if (bulkRes && bulkRes.status !== false && sheetName && self._activeStack.length > 0) {
+                    var activeCounts = self._activeStack[self._activeStack.length - 1];
+                    var inserted = typeof bulkRes.count === "number"
+                        ? bulkRes.count
+                        : (Array.isArray(bulkRes.data) ? bulkRes.data.length : 0);
+                    activeCounts[sheetName] = (activeCounts[sheetName] || 0) + inserted;
+                }
+                return bulkRes;
+            };
+        }
+
+        try {
+            for (var i = 0; i < list.length; i++) {
+                var name = list[i];
+                var instance = this._registry[name];
+                if (!instance) {
+                    throw new Error("Seeder '" + name + "' is not registered.");
+                }
+
+                if (typeof instance.call !== "function") {
+                    instance.call = function (subSeeders) {
+                        return self.call(subSeeders);
+                    };
+                }
+
+                var trackedCounts = {};
+                this._activeStack.push(trackedCounts);
+
+                var rawRes;
+                try {
+                    Logger.log("Seeding: " + name);
+                    rawRes = instance.run();
+                    Logger.log("Seeded:  " + name);
+                } finally {
+                    this._activeStack.pop();
+                }
+
+                var normalized = this._normalizeResult(rawRes, trackedCounts);
+                results.push({ seeder: name, result: normalized });
+            }
+        } finally {
+            if (hasGlobalCreate) {
+                create = originalCreate;
+            }
+            if (hasGlobalBulkCreate) {
+                bulkCreate = originalBulkCreate;
+            }
         }
 
         return results;
@@ -95,9 +123,7 @@ var Seeder = {
 };
 
 var DatabaseSeeder = {
-    order: [
-        "UserSeeder"
-    ],
+    order: [],
 
     run: function () {
         var targetSeeders = this.order.filter(function (name) {
@@ -130,8 +156,4 @@ function dbSeed(seederName) {
     }
 
     return DatabaseSeeder.run();
-}
-
-function dbSeedUser() {
-    return dbSeed("UserSeeder");
 }

@@ -116,7 +116,7 @@ function sheetRowsCached(sheetName) {
 function resolveTargetSheetName(propName, schema) {
     var plural = /[^aeiou]y$/i.test(propName)
         ? propName.replace(/y$/i, "ies")
-        : propName + "s";
+        : (/(s|x|z|ch|sh)$/i.test(propName) ? propName + "es" : propName + "s");
 
     if (schema && schema.sheets) {
         if (schema.sheets[plural]) return plural;
@@ -127,6 +127,17 @@ function resolveTargetSheetName(propName, schema) {
     if (sheet().getSheetByName(plural)) return plural;
     if (sheet().getSheetByName(propName)) return propName;
     return null;
+}
+
+function getModelPrimaryKey(sheetName) {
+    if (typeof Model !== "undefined" && typeof Model.getPrimaryKeyFor === "function") {
+        return Model.getPrimaryKeyFor(sheetName);
+    }
+    if (typeof Model !== "undefined" && typeof Model.resolve === "function") {
+        var meta = Model.resolve(sheetName);
+        if (meta && meta.primaryKey) return String(meta.primaryKey);
+    }
+    return "id";
 }
 
 function getSchemaMetadata(forceRebuild) {
@@ -168,15 +179,18 @@ function getSchemaMetadata(forceRebuild) {
         };
     }
 
+    _REQ_MEM.schema = schema;
+
     var sheetNames = Object.keys(schema.sheets);
     for (var j = 0; j < sheetNames.length; j++) {
         var currentSheet = sheetNames[j];
+        var currentPk = getModelPrimaryKey(currentSheet);
         var info = schema.sheets[currentSheet];
         var headers = info.headers;
 
         for (var h = 0; h < headers.length; h++) {
             var col = String(headers[h]);
-            if (col !== "id" && /_id$/.test(col)) {
+            if (col !== currentPk && /_id$/.test(col)) {
                 var propName = col.replace(/_id$/, "");
                 var targetSheet = resolveTargetSheetName(propName, schema);
 
@@ -201,7 +215,6 @@ function getSchemaMetadata(forceRebuild) {
         }
     }
 
-    _REQ_MEM.schema = schema;
     ChunkedCache.put("INFORMATION_SCHEMA", schema, CACHE_CONFIG.SCHEMA_TTL);
     return schema;
 }
@@ -220,8 +233,13 @@ function isModelSoftDeletesEnabled(sheetName) {
     return true;
 }
 
+function isSoftDeletedCell(val) {
+    return val !== "" && val !== null && val !== undefined;
+}
+
 function getRowIndex(sheetName, forceRebuild) {
     var useSoftDeletes = isModelSoftDeletesEnabled(sheetName);
+    var pkCol = getModelPrimaryKey(sheetName);
     var memKey = (useSoftDeletes ? "SD_" : "RAW_") + sheetName;
     var cacheKey = (useSoftDeletes ? "IDX_" : "IDX_RAW_") + sheetName;
 
@@ -254,13 +272,13 @@ function getRowIndex(sheetName, forceRebuild) {
     }
 
     var headers = rows[0];
-    var idIdx = headers.indexOf("id");
+    var idIdx = headers.indexOf(pkCol);
     var deletedIdx = useSoftDeletes ? headers.indexOf("deleted_at") : -1;
 
     var fkCols = [];
     for (var h = 0; h < headers.length; h++) {
         var colName = String(headers[h]);
-        if (colName !== "id" && /_id$/.test(colName)) {
+        if (colName !== pkCol && /_id$/.test(colName)) {
             fkCols.push({ name: colName, idx: h });
             indexObj.byFk[colName] = {};
         }
@@ -275,15 +293,12 @@ function getRowIndex(sheetName, forceRebuild) {
 
         if (idStr !== null) {
             var numId = parseInt(idStr, 10);
-            if (!isNaN(numId) && numId > indexObj.maxId) {
+            if (!isNaN(numId) && String(numId) === idStr && numId > indexObj.maxId) {
                 indexObj.maxId = numId;
             }
         }
 
-        var isDeleted = deletedIdx !== -1 &&
-            row[deletedIdx] !== "" &&
-            row[deletedIdx] !== null &&
-            row[deletedIdx] !== undefined;
+        var isDeleted = deletedIdx !== -1 && isSoftDeletedCell(row[deletedIdx]);
 
         if (isDeleted) {
             indexObj.totalTrashed++;
@@ -314,6 +329,43 @@ function getRowIndex(sheetName, forceRebuild) {
     return indexObj;
 }
 
+function invalidateAllCaches() {
+    var knownSheets = {};
+    Object.keys(_REQ_MEM.rows).forEach(function (k) { knownSheets[k] = true; });
+    if (_REQ_MEM.schema && _REQ_MEM.schema.sheets) {
+        Object.keys(_REQ_MEM.schema.sheets).forEach(function (k) { knownSheets[k] = true; });
+    }
+    var cachedSchema = ChunkedCache.get("INFORMATION_SCHEMA");
+    if (cachedSchema && cachedSchema.sheets) {
+        Object.keys(cachedSchema.sheets).forEach(function (k) { knownSheets[k] = true; });
+    }
+    try {
+        if (typeof sheet === "function" && sheet()) {
+            var allSheets = sheet().getSheets();
+            for (var i = 0; i < allSheets.length; i++) {
+                knownSheets[allSheets[i].getName()] = true;
+            }
+        }
+    } catch (_) { }
+
+    Object.keys(knownSheets).forEach(function (sName) {
+        invalidateSheetCache(sName, false);
+    });
+
+    _REQ_MEM.rows = {};
+    _REQ_MEM.indexes = {};
+    invalidateSchemaCache();
+
+    if (typeof Model !== "undefined" && typeof Model.resetValidationCache === "function") {
+        Model.resetValidationCache();
+    }
+}
+
+function invalidateSchemaCache() {
+    _REQ_MEM.schema = null;
+    ChunkedCache.remove("INFORMATION_SCHEMA");
+}
+
 function invalidateSheetCache(sheetName, invalidateSchema) {
     delete _REQ_MEM.rows[sheetName];
     delete _REQ_MEM.indexes["SD_" + sheetName];
@@ -322,8 +374,7 @@ function invalidateSheetCache(sheetName, invalidateSchema) {
     ChunkedCache.remove("IDX_RAW_" + sheetName);
 
     if (invalidateSchema) {
-        _REQ_MEM.schema = null;
-        ChunkedCache.remove("INFORMATION_SCHEMA");
+        invalidateSchemaCache();
     }
 }
 
@@ -383,30 +434,55 @@ function resolveDotPath(obj, path) {
     var current = obj;
     for (var i = 0; i < parts.length; i++) {
         if (current === null || current === undefined) return null;
+        if (Array.isArray(current)) {
+            var subPath = parts.slice(i).join(".");
+            var collected = [];
+            for (var j = 0; j < current.length; j++) {
+                var val = resolveDotPath(current[j], subPath);
+                if (val !== null && val !== undefined) {
+                    if (Array.isArray(val)) {
+                        collected = collected.concat(val);
+                    } else {
+                        collected.push(val);
+                    }
+                }
+            }
+            return collected.length > 0 ? collected : null;
+        }
         current = current[parts[i]];
     }
     return current;
 }
 
-function getRelationValueFromConfig(singleConfigs, row, path) {
+function getRelationValueFromConfig(singleConfigs, collectionConfigs, row, path) {
     var parts = path.split(".");
     var rootProp = parts[0];
-    var config = null;
 
     for (var i = 0; i < singleConfigs.length; i++) {
-        if (singleConfigs[i].propName === rootProp) {
-            config = singleConfigs[i];
-            break;
+        var sCfg = singleConfigs[i];
+        if (sCfg.propName === rootProp) {
+            if (sCfg.colIndex === -1) return null;
+            var fkVal = row[sCfg.colIndex];
+            var fkStr = (fkVal !== null && fkVal !== undefined) ? String(fkVal) : "";
+            var relObj = sCfg.lookupMap[fkStr] || null;
+            if (!relObj || parts.length === 1) return relObj;
+            return resolveDotPath(relObj, parts.slice(1).join("."));
         }
     }
-    if (!config || config.colIndex === -1) return null;
 
-    var fkVal = row[config.colIndex];
-    var fkStr = (fkVal !== null && fkVal !== undefined) ? String(fkVal) : "";
-    var relObj = config.lookupMap[fkStr] || null;
+    for (var c = 0; c < collectionConfigs.length; c++) {
+        var cCfg = collectionConfigs[c];
+        if (cCfg.propName === rootProp) {
+            if (cCfg.colIndex === -1) return null;
+            var pkVal = row[cCfg.colIndex];
+            var pkStr = (pkVal !== null && pkVal !== undefined) ? String(pkVal) : "";
+            var relList = cCfg.groupedByParentId[pkStr] || [];
+            if (parts.length === 1) return relList;
+            return resolveDotPath(relList, parts.slice(1).join("."));
+        }
+    }
 
-    if (!relObj || parts.length === 1) return relObj;
-    return resolveDotPath(relObj, parts.slice(1).join("."));
+    return null;
 }
 
 function parseWithRelations(withParam) {
@@ -480,7 +556,7 @@ function getAllSingleRelationsForSheet(sheetName) {
                     name: b.propName,
                     targetTable: b.targetSheet,
                     foreignKey: b.colName,
-                    ownerKey: "id",
+                    ownerKey: getModelPrimaryKey(b.targetSheet),
                     constraints: []
                 });
             }
@@ -493,6 +569,8 @@ function getAllSingleRelationsForSheet(sheetName) {
 function getAllCollectionRelationsForSheet(sheetName) {
     var result = [];
     var seen = {};
+    var seenFkPairs = {};
+    var parentPk = getModelPrimaryKey(sheetName);
 
     if (typeof Model !== "undefined" && typeof Model.getAllRelations === "function") {
         var modelRels = Model.getAllRelations(sheetName);
@@ -501,6 +579,9 @@ function getAllCollectionRelationsForSheet(sheetName) {
             if (desc && (desc.type === "hasMany" || desc.type === "belongsToMany")) {
                 result.push(desc);
                 seen[relName] = true;
+                if (desc.type === "hasMany" && desc.targetTable && desc.foreignKey) {
+                    seenFkPairs[desc.targetTable + ":" + desc.foreignKey] = true;
+                }
             }
         });
     }
@@ -509,13 +590,14 @@ function getAllCollectionRelationsForSheet(sheetName) {
     var childRels = (schema.hasManyMap && schema.hasManyMap[sheetName]) || [];
     for (var i = 0; i < childRels.length; i++) {
         var h = childRels[i];
-        if (!seen[h.childSheet]) {
+        var pairKey = h.childSheet + ":" + h.fkCol;
+        if (!seen[h.childSheet] && !seenFkPairs[pairKey]) {
             result.push({
                 type: "hasMany",
                 name: h.childSheet,
                 targetTable: h.childSheet,
                 foreignKey: h.fkCol,
-                localKey: "id",
+                localKey: parentPk,
                 constraints: []
             });
         }
@@ -533,12 +615,15 @@ function matchesRelationConstraints(rowObj, constraints) {
         var expected = c.value;
 
         if (op === "=" && String(actual) !== String(expected)) return false;
-        if (op === "!=" && String(actual) === String(expected)) return false;
-        if (op === ">" && !(Number(actual) > Number(expected))) return false;
-        if (op === ">=" && !(Number(actual) >= Number(expected))) return false;
-        if (op === "<" && !(Number(actual) < Number(expected))) return false;
-        if (op === "<=" && !(Number(actual) <= Number(expected))) return false;
-        if (op === "LIKE" && String(actual || "").toLowerCase().indexOf(String(expected).toLowerCase()) === -1) return false;
+        if ((op === "!=" || op === "<>") && String(actual) === String(expected)) return false;
+        if (op === ">" && !(compareSortValues(actual, expected, "ASC") > 0)) return false;
+        if (op === ">=" && !(compareSortValues(actual, expected, "ASC") >= 0)) return false;
+        if (op === "<" && !(compareSortValues(actual, expected, "ASC") < 0)) return false;
+        if (op === "<=" && !(compareSortValues(actual, expected, "ASC") <= 0)) return false;
+        if (op === "LIKE") {
+            var needle = String(expected || "").replace(/^%|%$/g, "").toLowerCase();
+            if (String(actual || "").toLowerCase().indexOf(needle) === -1) return false;
+        }
     }
     return true;
 }
@@ -553,9 +638,9 @@ function applyModelRowFormat(sheetName, obj, formatOpts) {
     return obj;
 }
 
-function prepareModelInputData(sheetName, rawData) {
+function prepareModelInputData(sheetName, rawData, options) {
     if (typeof Model !== "undefined" && typeof Model.prepareInputAttributes === "function") {
-        return Model.prepareInputAttributes(sheetName, rawData);
+        return Model.prepareInputAttributes(sheetName, rawData, options);
     }
     return Object.assign({}, rawData || {});
 }
@@ -566,6 +651,10 @@ function ensureModelResolved(sheetName) {
     }
 }
 
+function _requiresTextCellFormat(val) {
+    return /^(0\d+|\+\d+|=)/.test(String(val));
+}
+
 function find(sheet_name, id, options) {
     ensureModelResolved(sheet_name);
 
@@ -574,8 +663,11 @@ function find(sheet_name, id, options) {
     }
 
     var opts = options || {};
+    var pk = getModelPrimaryKey(sheet_name);
     var useSoftDeletes = isModelSoftDeletesEnabled(sheet_name);
-    var withOpt = opts.with !== undefined ? opts.with : "none";
+    var withOpt = (opts.with === undefined || opts.with === null || opts.with === false || opts.with === "")
+        ? "none"
+        : opts.with;
     var withPassword = opts.with_password === true;
     var makeVisible = opts.make_visible || [];
     var makeHidden = opts.make_hidden || [];
@@ -606,16 +698,17 @@ function find(sheet_name, id, options) {
         });
     }
 
-    var res = read(sheet_name, {
-        id: id,
+    var readFilters = {
         with: withOpt,
         with_password: withPassword,
         make_visible: makeVisible,
         make_hidden: makeHidden,
         with_trashed: withTrashed,
         only_trashed: onlyTrashed
-    }, 1, 1, null);
+    };
+    readFilters[pk] = id;
 
+    var res = read(sheet_name, readFilters, 1, 1, null);
     if (res && res.status && Array.isArray(res.data) && res.data.length > 0) {
         return res.data[0];
     }
@@ -636,7 +729,12 @@ function create(sheet_name, payload) {
         var schema = getSchemaMetadata();
         var sheetMeta = schema.sheets[sheet_name] || getSchemaMetadata(true).sheets[sheet_name];
         var headers = sheetMeta.headers;
-        var data = prepareModelInputData(sheet_name, payload.data);
+        if (!headers || headers.length === 0) {
+            return { status: false, message: "Sheet '" + sheet_name + "' has no header columns." };
+        }
+
+        var pk = getModelPrimaryKey(sheet_name);
+        var data = prepareModelInputData(sheet_name, payload.data, { force: Boolean(payload.force) });
         var useTimestamps = isModelTimestampsEnabled(sheet_name);
         var useSoftDeletes = isModelSoftDeletesEnabled(sheet_name);
 
@@ -644,43 +742,42 @@ function create(sheet_name, payload) {
             var rel = sheetMeta.belongsTo[b];
             if (data.hasOwnProperty(rel.colName)) {
                 var fkValue = data[rel.colName];
-
-                if (fkValue === undefined || fkValue === null || fkValue === "") {
-                    return { status: false, message: "Column '" + rel.colName + "' cannot be empty." };
-                }
-
-                var targetIndex = getRowIndex(rel.targetSheet);
-                if (!targetIndex.byId.hasOwnProperty(String(fkValue))) {
-                    return {
-                        status: false,
-                        message: "Record with " + rel.colName + " = " + fkValue + " not found in " + rel.targetSheet + "."
-                    };
+                if (fkValue !== undefined && fkValue !== null && fkValue !== "") {
+                    var targetIndex = getRowIndex(rel.targetSheet);
+                    if (!targetIndex.byId.hasOwnProperty(String(fkValue))) {
+                        return {
+                            status: false,
+                            message: "Record with " + rel.colName + " = " + fkValue + " not found in " + rel.targetSheet + "."
+                        };
+                    }
                 }
             }
         }
 
         var currentIndex = getRowIndex(sheet_name, true);
-        var defId = currentIndex.maxId + 1;
+        var hasExplicitPk = data.hasOwnProperty(pk) && data[pk] !== undefined && data[pk] !== null && String(data[pk]).trim() !== "";
+        var defId = hasExplicitPk ? data[pk] : (currentIndex.maxId + 1);
         var now = new Date();
 
         var values = [];
         for (var i = 0; i < headers.length; i++) {
             var colName = headers[i];
 
-            if (colName === "id") {
+            if (colName === pk) {
                 values.push(defId);
             } else if (colName === "created_at" || colName === "updated_at") {
-                values.push(useTimestamps ? now : (data.hasOwnProperty(colName) ? data[colName] : ""));
+                values.push(useTimestamps ? now : (data.hasOwnProperty(colName) && data[colName] !== null ? data[colName] : ""));
             } else if (colName === "deleted_at") {
-                values.push(useSoftDeletes ? "" : (data.hasOwnProperty(colName) ? data[colName] : ""));
+                values.push(useSoftDeletes ? "" : (data.hasOwnProperty(colName) && data[colName] !== null ? data[colName] : ""));
             } else {
-                values.push(data.hasOwnProperty(colName) ? data[colName] : "");
+                var rawCell = (data.hasOwnProperty(colName) && data[colName] !== null && data[colName] !== undefined) ? data[colName] : "";
+                values.push(rawCell);
             }
         }
 
         var newRow = getSheet.getLastRow() + 1;
         for (var j = 0; j < values.length; j++) {
-            if (/^(0\d+|\+\d+)/.test(String(values[j]))) {
+            if (_requiresTextCellFormat(values[j])) {
                 getSheet.getRange(newRow, j + 1).setNumberFormat("@");
                 values[j] = String(values[j]);
             }
@@ -689,7 +786,8 @@ function create(sheet_name, payload) {
         getSheet.getRange(newRow, 1, 1, values.length).setValues([values]);
         invalidateSheetCache(sheet_name, false);
 
-        var responseData = Object.assign({}, data, { id: defId });
+        var responseData = Object.assign({}, data);
+        responseData[pk] = defId;
         if (useTimestamps) {
             if (headers.indexOf("created_at") !== -1 && responseData.created_at === undefined) {
                 responseData.created_at = now;
@@ -713,6 +811,7 @@ function bulkCreate(sheet_name, payloadOrRecords) {
     var records = Array.isArray(payloadOrRecords)
         ? payloadOrRecords
         : (payloadOrRecords && Array.isArray(payloadOrRecords.data) ? payloadOrRecords.data : null);
+    var forceBypass = Boolean(payloadOrRecords && !Array.isArray(payloadOrRecords) && payloadOrRecords.force);
 
     if (!records || records.length === 0) {
         return { status: false, message: "Payload data must be a non-empty array." };
@@ -725,6 +824,11 @@ function bulkCreate(sheet_name, payloadOrRecords) {
         var schema = getSchemaMetadata();
         var sheetMeta = schema.sheets[sheet_name] || getSchemaMetadata(true).sheets[sheet_name];
         var headers = sheetMeta.headers;
+        if (!headers || headers.length === 0) {
+            return { status: false, message: "Sheet '" + sheet_name + "' has no header columns." };
+        }
+
+        var pk = getModelPrimaryKey(sheet_name);
         var useTimestamps = isModelTimestampsEnabled(sheet_name);
         var useSoftDeletes = isModelSoftDeletesEnabled(sheet_name);
 
@@ -744,23 +848,19 @@ function bulkCreate(sheet_name, payloadOrRecords) {
                 return { status: false, message: "Invalid record at index " + rIdx + "." };
             }
 
-            var rec = prepareModelInputData(sheet_name, rawRec);
+            var rec = prepareModelInputData(sheet_name, rawRec, { force: forceBypass });
             normalizedRecords.push(rec);
 
             for (var fkCol in fkIndexes) {
                 if (rec.hasOwnProperty(fkCol)) {
                     var fkValue = rec[fkCol];
-                    if (fkValue === undefined || fkValue === null || fkValue === "") {
-                        return {
-                            status: false,
-                            message: "Record at index " + rIdx + ": column '" + fkCol + "' cannot be empty."
-                        };
-                    }
-                    if (!fkIndexes[fkCol].index.byId.hasOwnProperty(String(fkValue))) {
-                        return {
-                            status: false,
-                            message: "Record at index " + rIdx + ": " + fkCol + " = " + fkValue + " not found in " + fkIndexes[fkCol].targetSheet + "."
-                        };
+                    if (fkValue !== undefined && fkValue !== null && fkValue !== "") {
+                        if (!fkIndexes[fkCol].index.byId.hasOwnProperty(String(fkValue))) {
+                            return {
+                                status: false,
+                                message: "Record at index " + rIdx + ": " + fkCol + " = " + fkValue + " not found in " + fkIndexes[fkCol].targetSheet + "."
+                            };
+                        }
                     }
                 }
             }
@@ -773,24 +873,31 @@ function bulkCreate(sheet_name, payloadOrRecords) {
 
         var rowsMatrix = [];
         var createdRecords = [];
+        var textFormatCols = {};
 
         for (var i = 0; i < normalizedRecords.length; i++) {
             var item = normalizedRecords[i];
-            var assignedId = nextId++;
+            var hasExplicitPk = item.hasOwnProperty(pk) && item[pk] !== undefined && item[pk] !== null && String(item[pk]).trim() !== "";
+            var assignedId = hasExplicitPk ? item[pk] : (nextId++);
             var rowValues = [];
 
             for (var c = 0; c < headers.length; c++) {
                 var colName = headers[c];
-                if (colName === "id") {
-                    rowValues.push(assignedId);
+                if (colName === pk) {
+                    if (_requiresTextCellFormat(assignedId)) {
+                        textFormatCols[c] = true;
+                        rowValues.push(String(assignedId));
+                    } else {
+                        rowValues.push(assignedId);
+                    }
                 } else if (colName === "created_at" || colName === "updated_at") {
-                    rowValues.push(useTimestamps ? now : (item.hasOwnProperty(colName) ? item[colName] : ""));
+                    rowValues.push(useTimestamps ? now : (item.hasOwnProperty(colName) && item[colName] !== null ? item[colName] : ""));
                 } else if (colName === "deleted_at") {
-                    rowValues.push(useSoftDeletes ? "" : (item.hasOwnProperty(colName) ? item[colName] : ""));
+                    rowValues.push(useSoftDeletes ? "" : (item.hasOwnProperty(colName) && item[colName] !== null ? item[colName] : ""));
                 } else {
-                    var cellVal = item.hasOwnProperty(colName) ? item[colName] : "";
-                    if (/^(0\d+|\+\d+)/.test(String(cellVal))) {
-                        getSheet.getRange(startRow + i, c + 1).setNumberFormat("@");
+                    var cellVal = (item.hasOwnProperty(colName) && item[colName] !== null && item[colName] !== undefined) ? item[colName] : "";
+                    if (_requiresTextCellFormat(cellVal)) {
+                        textFormatCols[c] = true;
                         cellVal = String(cellVal);
                     }
                     rowValues.push(cellVal);
@@ -799,7 +906,8 @@ function bulkCreate(sheet_name, payloadOrRecords) {
 
             rowsMatrix.push(rowValues);
 
-            var cleanItem = Object.assign({}, item, { id: assignedId });
+            var cleanItem = Object.assign({}, item);
+            cleanItem[pk] = assignedId;
             if (useTimestamps) {
                 if (headers.indexOf("created_at") !== -1 && cleanItem.created_at === undefined) {
                     cleanItem.created_at = now;
@@ -813,6 +921,12 @@ function bulkCreate(sheet_name, payloadOrRecords) {
             }
             applyModelRowFormat(sheet_name, cleanItem, false);
             createdRecords.push(cleanItem);
+        }
+
+        var textCols = Object.keys(textFormatCols);
+        for (var tc = 0; tc < textCols.length; tc++) {
+            var colIndex = Number(textCols[tc]);
+            getSheet.getRange(startRow, colIndex + 1, rowsMatrix.length, 1).setNumberFormat("@");
         }
 
         getSheet.getRange(startRow, 1, rowsMatrix.length, headers.length).setValues(rowsMatrix);
@@ -962,8 +1076,9 @@ function read(sheet_name, flt = null, page = 1, per_page = null, sort = null) {
         }
     }
 
+    var pkCol = getModelPrimaryKey(sheet_name);
     if (!sortBy) {
-        sortBy = "id";
+        sortBy = pkCol;
         sortDir = "DESC";
     }
 
@@ -1063,8 +1178,12 @@ function read(sheet_name, flt = null, page = 1, per_page = null, sort = null) {
 
     var validRelationProps = {};
     var allSingleRels = getAllSingleRelationsForSheet(sheet_name);
+    var allColRels = getAllCollectionRelationsForSheet(sheet_name);
     for (var vr = 0; vr < allSingleRels.length; vr++) {
         validRelationProps[allSingleRels[vr].name] = true;
+    }
+    for (var vrc = 0; vrc < allColRels.length; vrc++) {
+        validRelationProps[allColRels[vrc].name] = true;
     }
 
     for (var key in customFilters) {
@@ -1121,7 +1240,15 @@ function read(sheet_name, flt = null, page = 1, per_page = null, sort = null) {
             data: [],
             recordsTotal: 0,
             recordsFiltered: 0,
-            meta: { current_page: 1, last_page: 1, per_page: per_page || 0, total: 0 }
+            meta: {
+                current_page: 1,
+                last_page: 1,
+                per_page: per_page || 0,
+                total: 0,
+                from: null,
+                to: null,
+                has_more_pages: false
+            }
         };
     }
 
@@ -1177,9 +1304,10 @@ function read(sheet_name, flt = null, page = 1, per_page = null, sort = null) {
         var relUseSoftDeletes = isModelSoftDeletesEnabled(relDesc.targetTable);
         var relDeletedIdx = relUseSoftDeletes ? relHeaders.indexOf("deleted_at") : -1;
 
+        var targetPk = getModelPrimaryKey(relDesc.targetTable);
         var matchColName = relDesc.type === "hasOne"
-            ? (relDesc.foreignKey || "id")
-            : (relDesc.ownerKey || "id");
+            ? (relDesc.foreignKey || targetPk)
+            : (relDesc.ownerKey || targetPk);
         var matchColIdx = relHeaders.indexOf(matchColName);
         if (matchColIdx === -1) return null;
 
@@ -1194,7 +1322,7 @@ function read(sheet_name, flt = null, page = 1, per_page = null, sort = null) {
             if (nestedMap) {
                 nestedConfigs.push({
                     propName: nRel.name,
-                    sourceKey: nRel.type === "hasOne" ? (nRel.localKey || "id") : nRel.foreignKey,
+                    sourceKey: nRel.type === "hasOne" ? (nRel.localKey || targetPk) : nRel.foreignKey,
                     lookupMap: nestedMap
                 });
             }
@@ -1203,7 +1331,7 @@ function read(sheet_name, flt = null, page = 1, per_page = null, sort = null) {
         var candidatesByKey = {};
         for (var r = 1; r < relRows.length; r++) {
             var rRow = relRows[r];
-            if (relUseSoftDeletes && !withTrashed && !onlyTrashed && relDeletedIdx !== -1 && rRow[relDeletedIdx] !== "") continue;
+            if (relUseSoftDeletes && !withTrashed && !onlyTrashed && relDeletedIdx !== -1 && isSoftDeletedCell(rRow[relDeletedIdx])) continue;
 
             var keyVal = rRow[matchColIdx];
             if (keyVal === null || keyVal === undefined || keyVal === "") continue;
@@ -1229,7 +1357,7 @@ function read(sheet_name, flt = null, page = 1, per_page = null, sort = null) {
             candidatesByKey[mapKey].push(rObj);
         }
 
-        var sortCol = relDesc.orderByCol || "id";
+        var sortCol = relDesc.orderByCol || targetPk;
         var sortDir = relDesc.orderByDir || "DESC";
         var lookupMap = {};
 
@@ -1256,6 +1384,7 @@ function read(sheet_name, flt = null, page = 1, per_page = null, sort = null) {
         var childHeaders = childRows[0];
         var childUseSoftDeletes = isModelSoftDeletesEnabled(childSheetName);
         var deletedIndex = childUseSoftDeletes ? childHeaders.indexOf("deleted_at") : -1;
+        var targetPk = getModelPrimaryKey(childSheetName);
         var childGroupMap = {};
 
         if (relDesc.type === "belongsToMany") {
@@ -1265,13 +1394,13 @@ function read(sheet_name, flt = null, page = 1, per_page = null, sort = null) {
             var pivotHeaders = pivotRows[0];
             var fPivotIdx = pivotHeaders.indexOf(relDesc.foreignPivotKey);
             var rPivotIdx = pivotHeaders.indexOf(relDesc.relatedPivotKey);
-            var relKeyIdx = childHeaders.indexOf(relDesc.relatedKey || "id");
+            var relKeyIdx = childHeaders.indexOf(relDesc.relatedKey || targetPk);
             if (fPivotIdx === -1 || rPivotIdx === -1 || relKeyIdx === -1) return null;
 
             var targetById = {};
             for (var cr = 1; cr < childRows.length; cr++) {
                 var cRow = childRows[cr];
-                if (childUseSoftDeletes && !withTrashed && !onlyTrashed && deletedIndex !== -1 && cRow[deletedIndex] !== "") continue;
+                if (childUseSoftDeletes && !withTrashed && !onlyTrashed && deletedIndex !== -1 && isSoftDeletedCell(cRow[deletedIndex])) continue;
                 var cObj = {};
                 for (var ch = 0; ch < childHeaders.length; ch++) {
                     cObj[childHeaders[ch]] = cRow[ch];
@@ -1306,7 +1435,7 @@ function read(sheet_name, flt = null, page = 1, per_page = null, sort = null) {
 
             for (var hr = 1; hr < childRows.length; hr++) {
                 var hRow = childRows[hr];
-                if (childUseSoftDeletes && !withTrashed && !onlyTrashed && deletedIndex !== -1 && hRow[deletedIndex] !== "") continue;
+                if (childUseSoftDeletes && !withTrashed && !onlyTrashed && deletedIndex !== -1 && isSoftDeletedCell(hRow[deletedIndex])) continue;
 
                 var fkValue = hRow[fkIndex];
                 if (fkValue === null || fkValue === undefined || fkValue === "") continue;
@@ -1325,7 +1454,7 @@ function read(sheet_name, flt = null, page = 1, per_page = null, sort = null) {
         }
 
         var hasDisplayOrder = childHeaders.indexOf("display_order") !== -1;
-        var sortCol = relDesc.orderByCol || (hasDisplayOrder ? "display_order" : "id");
+        var sortCol = relDesc.orderByCol || (hasDisplayOrder ? "display_order" : targetPk);
         var sortDirStr = relDesc.orderByCol
             ? (relDesc.orderByDir || "DESC")
             : (hasDisplayOrder ? "ASC" : "DESC");
@@ -1345,7 +1474,7 @@ function read(sheet_name, flt = null, page = 1, per_page = null, sort = null) {
             var csMap = buildSingleRelationMap(csRel, depth + 1, csPath, allowedPathsMap);
             if (!csMap) continue;
 
-            var csParentKey = csRel.type === "hasOne" ? (csRel.localKey || "id") : csRel.foreignKey;
+            var csParentKey = csRel.type === "hasOne" ? (csRel.localKey || targetPk) : csRel.foreignKey;
             Object.keys(childGroupMap).forEach(function (gKey) {
                 childGroupMap[gKey].forEach(function (childItem) {
                     var cFk = childItem[csParentKey];
@@ -1364,7 +1493,7 @@ function read(sheet_name, flt = null, page = 1, per_page = null, sort = null) {
             var nColMap = buildCollectionLookupMap(nColRel, nColPath, depth + 1, allowedPathsMap);
             if (!nColMap) continue;
 
-            var nParentKey = nColRel.localKey || nColRel.parentKey || "id";
+            var nParentKey = nColRel.localKey || nColRel.parentKey || targetPk;
             Object.keys(childGroupMap).forEach(function (gKey) {
                 childGroupMap[gKey].forEach(function (childItem) {
                     var cKeyVal = (childItem[nParentKey] !== null && childItem[nParentKey] !== undefined)
@@ -1405,7 +1534,7 @@ function read(sheet_name, flt = null, page = 1, per_page = null, sort = null) {
         if (useAutoEarlyRelations || earlyNeededPaths[sRel.name]) {
             var sMap = buildSingleRelationMap(sRel, 1, sRel.name, earlyAllowedMap);
             if (sMap) {
-                var sourceCol = sRel.type === "hasOne" ? (sRel.localKey || "id") : sRel.foreignKey;
+                var sourceCol = sRel.type === "hasOne" ? (sRel.localKey || pkCol) : sRel.foreignKey;
                 earlySingleConfigs.push({
                     colIndex: colMap.hasOwnProperty(sourceCol) ? colMap[sourceCol] : -1,
                     propName: sRel.name,
@@ -1416,20 +1545,17 @@ function read(sheet_name, flt = null, page = 1, per_page = null, sort = null) {
     }
 
     var earlyCollectionConfigs = [];
-    if (useNestedWithGlobalSearch) {
-        var allColRels = getAllCollectionRelationsForSheet(sheet_name);
-        for (var ec = 0; ec < allColRels.length; ec++) {
-            var cRelDesc = allColRels[ec];
-            if (useAutoEarlyRelations || earlyNeededPaths[cRelDesc.name]) {
-                var cGroupMap = buildCollectionLookupMap(cRelDesc, cRelDesc.name, 1, earlyAllowedMap);
-                if (cGroupMap) {
-                    var parentKeyCol = cRelDesc.localKey || cRelDesc.parentKey || "id";
-                    earlyCollectionConfigs.push({
-                        propName: cRelDesc.name,
-                        colIndex: colMap.hasOwnProperty(parentKeyCol) ? colMap[parentKeyCol] : -1,
-                        groupedByParentId: cGroupMap
-                    });
-                }
+    for (var ec = 0; ec < allColRels.length; ec++) {
+        var cRelDesc = allColRels[ec];
+        if (useAutoEarlyRelations || earlyNeededPaths[cRelDesc.name]) {
+            var cGroupMap = buildCollectionLookupMap(cRelDesc, cRelDesc.name, 1, earlyAllowedMap);
+            if (cGroupMap) {
+                var parentKeyCol = cRelDesc.localKey || cRelDesc.parentKey || pkCol;
+                earlyCollectionConfigs.push({
+                    propName: cRelDesc.name,
+                    colIndex: colMap.hasOwnProperty(parentKeyCol) ? colMap[parentKeyCol] : -1,
+                    groupedByParentId: cGroupMap
+                });
             }
         }
     }
@@ -1442,9 +1568,9 @@ function read(sheet_name, flt = null, page = 1, per_page = null, sort = null) {
     var candidateArrayIndices = null;
 
     if (!useSoftDeletes || !includeDeleted) {
-        if (customFilters.id) {
-            var idOp = typeof customFilters.id === "object" ? String(customFilters.id.operator || "=") : "=";
-            var idVal = typeof customFilters.id === "object" ? customFilters.id.value : customFilters.id;
+        if (customFilters[pkCol]) {
+            var idOp = typeof customFilters[pkCol] === "object" ? String(customFilters[pkCol].operator || "=") : "=";
+            var idVal = typeof customFilters[pkCol] === "object" ? customFilters[pkCol].value : customFilters[pkCol];
             if (idOp === "=" && idVal !== null && idVal !== undefined) {
                 var targetRowNum = rowIndex.byId[String(idVal)];
                 candidateArrayIndices = targetRowNum ? [targetRowNum - 1] : [];
@@ -1481,10 +1607,7 @@ function read(sheet_name, flt = null, page = 1, per_page = null, sort = null) {
         if (!row) continue;
 
         if (useSoftDeletes) {
-            var isDeleted = deletedAtIndex !== -1 &&
-                row[deletedAtIndex] !== "" &&
-                row[deletedAtIndex] !== null &&
-                row[deletedAtIndex] !== undefined;
+            var isDeleted = deletedAtIndex !== -1 && isSoftDeletedCell(row[deletedAtIndex]);
 
             if (onlyTrashed) {
                 if (!isDeleted) continue;
@@ -1506,7 +1629,7 @@ function read(sheet_name, flt = null, page = 1, per_page = null, sort = null) {
             if (!globalMatch) {
                 if (relationSearchColumns.length > 0) {
                     for (var rs = 0; rs < relationSearchColumns.length; rs++) {
-                        var relVal = getRelationValueFromConfig(earlySingleConfigs, row, relationSearchColumns[rs]);
+                        var relVal = getRelationValueFromConfig(earlySingleConfigs, earlyCollectionConfigs, row, relationSearchColumns[rs]);
                         if (isNestedValueMatch(relVal, globalSearch, 0)) {
                             globalMatch = true;
                             break;
@@ -1548,7 +1671,7 @@ function read(sheet_name, flt = null, page = 1, per_page = null, sort = null) {
             for (var csIdx = 0; csIdx < columnSearches.length; csIdx++) {
                 var sCfg = columnSearches[csIdx];
                 var sVal = sCfg.column.indexOf(".") !== -1
-                    ? getRelationValueFromConfig(earlySingleConfigs, row, sCfg.column)
+                    ? getRelationValueFromConfig(earlySingleConfigs, earlyCollectionConfigs, row, sCfg.column)
                     : (colMap.hasOwnProperty(sCfg.column) ? row[colMap[sCfg.column]] : null);
 
                 if (!isSearchMatch(sVal, sCfg.value)) {
@@ -1561,7 +1684,7 @@ function read(sheet_name, flt = null, page = 1, per_page = null, sort = null) {
         if (isMatch && Object.keys(customFilters).length > 0) {
             for (var fltKey in customFilters) {
                 var cellValue = fltKey.indexOf(".") !== -1
-                    ? getRelationValueFromConfig(earlySingleConfigs, row, fltKey)
+                    ? getRelationValueFromConfig(earlySingleConfigs, earlyCollectionConfigs, row, fltKey)
                     : (colMap.hasOwnProperty(fltKey) ? row[colMap[fltKey]] : undefined);
 
                 if (cellValue === undefined) {
@@ -1578,40 +1701,70 @@ function read(sheet_name, flt = null, page = 1, per_page = null, sort = null) {
                     fltValue = fltCondition.value;
                 }
 
-                if (cellValue === null || fltValue === null || fltValue === undefined) {
+                if (fltValue === undefined) {
                     isMatch = false;
                     break;
                 }
 
-                var cellNum = parseFloat(cellValue);
-                var fltNum = parseFloat(fltValue);
-                var isNum = !isNaN(cellNum) && !isNaN(fltNum) &&
-                    String(cellValue).trim() !== "" && String(fltValue).trim() !== "";
+                var isCellEmpty = cellValue === null || cellValue === "";
+                var isFltEmpty = fltValue === null || fltValue === "";
 
-                switch (operator) {
-                    case "=":
-                        if (String(cellValue) !== String(fltValue)) isMatch = false;
+                var valuesToCheck = Array.isArray(cellValue) ? cellValue : [cellValue];
+                var condMatched = false;
+
+                for (var vc = 0; vc < valuesToCheck.length; vc++) {
+                    var singleVal = valuesToCheck[vc];
+                    var isCellEmpty = singleVal === null || singleVal === "";
+                    var isFltEmpty = fltValue === null || fltValue === "";
+                    var itemOk = true;
+
+                    switch (operator) {
+                        case "=":
+                            if (isCellEmpty && isFltEmpty) break;
+                            if (isCellEmpty || isFltEmpty || String(singleVal) !== String(fltValue)) itemOk = false;
+                            break;
+                        case "!=":
+                        case "<>":
+                            if (isCellEmpty && isFltEmpty) {
+                                itemOk = false;
+                            } else if (!isCellEmpty && !isFltEmpty && String(singleVal) === String(fltValue)) {
+                                itemOk = false;
+                            }
+                            break;
+                        case ">":
+                            if (isCellEmpty || isFltEmpty || !(compareSortValues(singleVal, fltValue, "ASC") > 0)) itemOk = false;
+                            break;
+                        case ">=":
+                            if (isCellEmpty || isFltEmpty || !(compareSortValues(singleVal, fltValue, "ASC") >= 0)) itemOk = false;
+                            break;
+                        case "<":
+                            if (isCellEmpty || isFltEmpty || !(compareSortValues(singleVal, fltValue, "ASC") < 0)) itemOk = false;
+                            break;
+                        case "<=":
+                            if (isCellEmpty || isFltEmpty || !(compareSortValues(singleVal, fltValue, "ASC") <= 0)) itemOk = false;
+                            break;
+                        case "LIKE": {
+                            if (isCellEmpty || isFltEmpty) {
+                                itemOk = false;
+                            } else {
+                                var needle = String(fltValue).replace(/^%|%$/g, "").toLowerCase();
+                                if (String(singleVal).toLowerCase().indexOf(needle) === -1) itemOk = false;
+                            }
+                            break;
+                        }
+                        default:
+                            itemOk = false;
+                    }
+
+                    if (itemOk) {
+                        condMatched = true;
                         break;
-                    case "!=":
-                        if (String(cellValue) === String(fltValue)) isMatch = false;
-                        break;
-                    case ">":
-                        if (isNum ? cellNum <= fltNum : cellValue <= fltValue) isMatch = false;
-                        break;
-                    case ">=":
-                        if (isNum ? cellNum < fltNum : cellValue < fltValue) isMatch = false;
-                        break;
-                    case "<":
-                        if (isNum ? cellNum >= fltNum : cellValue >= fltValue) isMatch = false;
-                        break;
-                    case "<=":
-                        if (isNum ? cellNum > fltNum : cellValue > fltValue) isMatch = false;
-                        break;
-                    case "LIKE":
-                        if (String(cellValue).toLowerCase().indexOf(String(fltValue).toLowerCase()) === -1) isMatch = false;
-                        break;
-                    default:
-                        isMatch = false;
+                    }
+                }
+
+                if (!condMatched) {
+                    isMatch = false;
+                    break;
                 }
                 if (!isMatch) break;
             }
@@ -1649,7 +1802,7 @@ function read(sheet_name, flt = null, page = 1, per_page = null, sort = null) {
         for (var g = 0; g < data.length; g++) {
             var item = data[g];
             var groupVal = resolveDotPath(item, groupBy);
-            var groupKeyStr = (groupVal !== null && groupVal !== undefined) ? String(groupVal).trim() : "Unknown";
+            var groupKeyStr = (groupVal !== null && groupVal !== undefined && groupVal !== "") ? String(groupVal).trim() : "Unknown";
 
             if (!groupedMap[groupKeyStr]) {
                 var newGroup = { group_key: groupKeyStr, items: [] };
@@ -1670,11 +1823,6 @@ function read(sheet_name, flt = null, page = 1, per_page = null, sort = null) {
             }
         }
 
-        for (var gd = 0; gd < groupedData.length; gd++) {
-            groupedData[gd].items.sort(function (a, b) {
-                return (parseInt(b.id, 10) || 0) - (parseInt(a.id, 10) || 0);
-            });
-        }
         data = groupedData;
     }
 
@@ -1682,23 +1830,32 @@ function read(sheet_name, flt = null, page = 1, per_page = null, sort = null) {
     var currentPage = paginationEnabled ? parseInt(page, 10) : 1;
     var itemsPerPage = paginationEnabled ? parseInt(per_page, 10) : total;
     var lastPage = 1;
+    var offsetStart = 0;
 
     if (paginationEnabled) {
         if (isNaN(currentPage) || currentPage < 1 || isNaN(itemsPerPage) || itemsPerPage < 1) {
             return { status: false, message: "Invalid pagination parameters." };
         }
 
-        lastPage = Math.ceil(total / itemsPerPage);
+        lastPage = Math.max(1, Math.ceil(total / itemsPerPage));
         if (currentPage > lastPage && total > 0) {
             return {
                 status: false,
                 message: "Page not found or out of bounds.",
-                meta: { current_page: currentPage, last_page: lastPage, per_page: itemsPerPage, total: total }
+                meta: {
+                    current_page: currentPage,
+                    last_page: lastPage,
+                    per_page: itemsPerPage,
+                    total: total,
+                    from: null,
+                    to: null,
+                    has_more_pages: false
+                }
             };
         }
 
-        var startIndex = (currentPage - 1) * itemsPerPage;
-        data = data.slice(startIndex, startIndex + itemsPerPage);
+        offsetStart = (currentPage - 1) * itemsPerPage;
+        data = data.slice(offsetStart, offsetStart + itemsPerPage);
     }
 
     if (data.length > 0) {
@@ -1738,7 +1895,7 @@ function read(sheet_name, flt = null, page = 1, per_page = null, sort = null) {
                 if (!lateMap) continue;
 
                 var parentKeyCol = lateRel.type === "hasOne"
-                    ? (lateRel.localKey || "id")
+                    ? (lateRel.localKey || pkCol)
                     : lateRel.foreignKey;
 
                 for (var tr = 0; tr < targetRecords.length; tr++) {
@@ -1757,7 +1914,7 @@ function read(sheet_name, flt = null, page = 1, per_page = null, sort = null) {
                 var colLookup = buildCollectionLookupMap(childRel, childRel.name, 1, allowedPaths);
                 if (!colLookup) continue;
 
-                var parentLocalKey = childRel.localKey || childRel.parentKey || "id";
+                var parentLocalKey = childRel.localKey || childRel.parentKey || pkCol;
                 for (var p = 0; p < targetRecords.length; p++) {
                     var parent = targetRecords[p];
                     var pKey = (parent[parentLocalKey] !== null && parent[parentLocalKey] !== undefined)
@@ -1783,7 +1940,10 @@ function read(sheet_name, flt = null, page = 1, per_page = null, sort = null) {
             current_page: currentPage,
             last_page: lastPage,
             per_page: itemsPerPage,
-            total: total
+            total: total,
+            from: total === 0 || data.length === 0 ? null : offsetStart + 1,
+            to: total === 0 || data.length === 0 ? null : offsetStart + data.length,
+            has_more_pages: currentPage < lastPage
         }
     };
 }
@@ -1806,33 +1966,39 @@ function update(sheet_name, payload) {
         var sheetMeta = schema.sheets[sheet_name] || getSchemaMetadata(true).sheets[sheet_name];
         var headers = sheetMeta.headers;
         var colMap = sheetMeta.colMap;
-        var data = prepareModelInputData(sheet_name, payload.data);
+        if (!headers || headers.length === 0) {
+            return { status: false, message: "Sheet '" + sheet_name + "' has no header columns." };
+        }
+
+        var pk = getModelPrimaryKey(sheet_name);
+        var data = prepareModelInputData(sheet_name, payload.data, { force: Boolean(payload.force) });
         var useTimestamps = isModelTimestampsEnabled(sheet_name);
         var useSoftDeletes = isModelSoftDeletesEnabled(sheet_name);
 
-        if (!colMap.hasOwnProperty("id")) {
-            return { status: false, message: "Column 'id' not found." };
+        if (!colMap.hasOwnProperty(pk)) {
+            return { status: false, message: "Column '" + pk + "' not found." };
+        }
+        if (data[pk] === undefined || data[pk] === null || String(data[pk]).trim() === "") {
+            return { status: false, message: "Record ID is required for update." };
         }
 
         for (var b = 0; b < sheetMeta.belongsTo.length; b++) {
             var rel = sheetMeta.belongsTo[b];
             if (data.hasOwnProperty(rel.colName)) {
                 var fkValue = data[rel.colName];
-                if (fkValue === undefined || fkValue === null || fkValue === "") {
-                    return { status: false, message: "Column '" + rel.colName + "' cannot be empty." };
-                }
-
-                var targetIndex = getRowIndex(rel.targetSheet);
-                if (!targetIndex.byId.hasOwnProperty(String(fkValue))) {
-                    return {
-                        status: false,
-                        message: "Record with " + rel.colName + " = " + fkValue + " not found in " + rel.targetSheet + "."
-                    };
+                if (fkValue !== undefined && fkValue !== null && fkValue !== "") {
+                    var targetIndex = getRowIndex(rel.targetSheet);
+                    if (!targetIndex.byId.hasOwnProperty(String(fkValue))) {
+                        return {
+                            status: false,
+                            message: "Record with " + rel.colName + " = " + fkValue + " not found in " + rel.targetSheet + "."
+                        };
+                    }
                 }
             }
         }
 
-        var idStr = String(data.id);
+        var idStr = String(data[pk]);
         var rowIndex = getRowIndex(sheet_name);
         var targetSheetRow = rowIndex.byId[idStr];
 
@@ -1843,7 +2009,7 @@ function update(sheet_name, payload) {
             return { status: false, message: "Data not available." };
         }
 
-        var idColIdx = colMap["id"];
+        var idColIdx = colMap[pk];
         if (!rows[targetSheetRow - 1] || String(rows[targetSheetRow - 1][idColIdx]) !== idStr) {
             rowIndex = getRowIndex(sheet_name, true);
             targetSheetRow = rowIndex.byId[idStr];
@@ -1855,11 +2021,11 @@ function update(sheet_name, payload) {
         var updatedRow = rows[targetSheetRow - 1].slice();
 
         for (var key in data) {
-            if (key === "id" || (useSoftDeletes && key === "deleted_at")) continue;
+            if (key === pk || (useSoftDeletes && key === "deleted_at")) continue;
             if (colMap.hasOwnProperty(key)) {
                 var cIdx = colMap[key];
-                var val = data[key];
-                if (/^(0\d+|\+\d+)/.test(String(val))) {
+                var val = (data[key] === null || data[key] === undefined) ? "" : data[key];
+                if (_requiresTextCellFormat(val)) {
                     getSheet.getRange(targetSheetRow, cIdx + 1).setNumberFormat("@");
                     updatedRow[cIdx] = String(val);
                 } else {
@@ -1888,6 +2054,10 @@ function update(sheet_name, payload) {
 function destroy(sheet_name, id) {
     ensureModelResolved(sheet_name);
 
+    if (id === undefined || id === null || String(id).trim() === "") {
+        return { status: false, message: "Record ID is required." };
+    }
+
     return _withScriptLock(function () {
         var getSheet = sheet().getSheetByName(sheet_name);
         if (!getSheet) return { status: false, message: "Sheet does not exist." };
@@ -1895,13 +2065,14 @@ function destroy(sheet_name, id) {
         var rows = sheetRowsCached(sheet_name);
         if (!rows || rows.length < 2) return { status: false, message: "Data does not exist." };
 
+        var pk = getModelPrimaryKey(sheet_name);
         var schema = getSchemaMetadata();
         var sheetMeta = schema.sheets[sheet_name] || getSchemaMetadata(true).sheets[sheet_name];
         var colMap = sheetMeta.colMap;
         var useSoftDeletes = isModelSoftDeletesEnabled(sheet_name);
 
-        if (!colMap.hasOwnProperty("id")) {
-            return { status: false, message: "Column 'id' not found." };
+        if (!colMap.hasOwnProperty(pk)) {
+            return { status: false, message: "Column '" + pk + "' not found." };
         }
 
         var idStr = String(id);
@@ -1915,7 +2086,7 @@ function destroy(sheet_name, id) {
             return { status: false, message: "Data not available." };
         }
 
-        var idColIdx = colMap["id"];
+        var idColIdx = colMap[pk];
         if (!rows[targetSheetRow - 1] || String(rows[targetSheetRow - 1][idColIdx]) !== idStr) {
             rowIndex = getRowIndex(sheet_name, true);
             targetSheetRow = rowIndex.byId[idStr];
@@ -1939,6 +2110,10 @@ function destroy(sheet_name, id) {
 function restore(sheet_name, id) {
     ensureModelResolved(sheet_name);
 
+    if (id === undefined || id === null || String(id).trim() === "") {
+        return { status: false, message: "Record ID is required." };
+    }
+
     return _withScriptLock(function () {
         var getSheet = sheet().getSheetByName(sheet_name);
         if (!getSheet) return { status: false, message: "Sheet does not exist." };
@@ -1946,14 +2121,15 @@ function restore(sheet_name, id) {
         var rows = sheetRowsCached(sheet_name);
         if (!rows || rows.length < 2) return { status: false, message: "Data does not exist." };
 
+        var pk = getModelPrimaryKey(sheet_name);
         var schema = getSchemaMetadata();
         var sheetMeta = schema.sheets[sheet_name] || getSchemaMetadata(true).sheets[sheet_name];
         var colMap = sheetMeta.colMap;
         var useSoftDeletes = isModelSoftDeletesEnabled(sheet_name);
         var useTimestamps = isModelTimestampsEnabled(sheet_name);
 
-        if (!colMap.hasOwnProperty("id")) {
-            return { status: false, message: "Column 'id' not found." };
+        if (!colMap.hasOwnProperty(pk)) {
+            return { status: false, message: "Column '" + pk + "' not found." };
         }
         if (!useSoftDeletes || !colMap.hasOwnProperty("deleted_at")) {
             return { status: false, message: "Soft deletes are not enabled on this sheet." };
@@ -1970,7 +2146,7 @@ function restore(sheet_name, id) {
             return { status: false, message: "Data does not exist." };
         }
 
-        var idColIdx = colMap["id"];
+        var idColIdx = colMap[pk];
         if (!rows[targetSheetRow - 1] || String(rows[targetSheetRow - 1][idColIdx]) !== idStr) {
             rowIndex = getRowIndex(sheet_name, true);
             targetSheetRow = rowIndex.trashedById[idStr];
@@ -1992,6 +2168,10 @@ function restore(sheet_name, id) {
 function forceDelete(sheet_name, id) {
     ensureModelResolved(sheet_name);
 
+    if (id === undefined || id === null || String(id).trim() === "") {
+        return { status: false, message: "Record ID is required." };
+    }
+
     return _withScriptLock(function () {
         var getSheet = sheet().getSheetByName(sheet_name);
         if (!getSheet) return { status: false, message: "Sheet does not exist." };
@@ -1999,12 +2179,13 @@ function forceDelete(sheet_name, id) {
         var rows = sheetRowsCached(sheet_name);
         if (!rows || rows.length < 2) return { status: false, message: "Data does not exist." };
 
+        var pk = getModelPrimaryKey(sheet_name);
         var schema = getSchemaMetadata();
         var sheetMeta = schema.sheets[sheet_name] || getSchemaMetadata(true).sheets[sheet_name];
         var colMap = sheetMeta.colMap;
 
-        if (!colMap.hasOwnProperty("id")) {
-            return { status: false, message: "Column 'id' not found." };
+        if (!colMap.hasOwnProperty(pk)) {
+            return { status: false, message: "Column '" + pk + "' not found." };
         }
 
         var idStr = String(id);
@@ -2015,7 +2196,7 @@ function forceDelete(sheet_name, id) {
             return { status: false, message: "Data does not exist." };
         }
 
-        var idColIdx = colMap["id"];
+        var idColIdx = colMap[pk];
         if (!rows[targetSheetRow - 1] || String(rows[targetSheetRow - 1][idColIdx]) !== idStr) {
             rowIndex = getRowIndex(sheet_name, true);
             targetSheetRow = rowIndex.byId[idStr] || rowIndex.trashedById[idStr];

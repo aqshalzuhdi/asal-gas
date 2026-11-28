@@ -12,6 +12,7 @@
         ".json"
     ],
     "filePushOrder": [
+        "src/core/Workspace.js",
         "src/config/Config.js",
         "src/core/Database.js",
         "src/core/Helpers.js",
@@ -27,8 +28,7 @@
         "src/core/Seeder.js",
         "src/core/Model.js",
         "src/core/Controller.js",
-        "src/middleware/Authenticate.js",
-        "src/core/Workspace.js"
+        "src/middleware/Authenticate.js"
     ],
     "skipSubdirectories": false
 }
