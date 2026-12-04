@@ -537,7 +537,7 @@ class ModelQueryBuilder {
             rows = rows.slice(0, this._limit);
         }
 
-        return rows;
+        return this.ModelClass.hydrateMany(rows);
     }
 
     first() {
@@ -564,7 +564,7 @@ class ModelQueryBuilder {
         }
 
         var mergedWith = this._resolveRelationsOption(undefined);
-        return find(this.ModelClass.getTable(), id, {
+        var record = find(this.ModelClass.getTable(), id, {
             with: mergedWith,
             with_trashed: this._withTrashed,
             only_trashed: this._onlyTrashed,
@@ -572,6 +572,8 @@ class ModelQueryBuilder {
             make_visible: this._makeVisible.slice(),
             make_hidden: this._makeHidden.slice()
         });
+
+        return this.ModelClass.hydrate(record);
     }
 
     paginate(perPage, page) {
@@ -925,6 +927,49 @@ class Model {
             return forceDelete(this.getTable(), id);
         }
         return destroy(this.getTable(), id);
+    }
+
+    update(data) {
+        var ModelClass = this.constructor;
+        var pk = ModelClass.getPrimaryKey();
+        var res = ModelClass.update(this[pk], data);
+        if (res && res.status && res.data) {
+            Object.assign(this, res.data);
+        }
+        return res;
+    }
+
+    delete() {
+        var ModelClass = this.constructor;
+        var pk = ModelClass.getPrimaryKey();
+        return ModelClass.destroy(this[pk]);
+    }
+
+    restore() {
+        var ModelClass = this.constructor;
+        var pk = ModelClass.getPrimaryKey();
+        return ModelClass.restore(this[pk]);
+    }
+
+    forceDelete() {
+        var ModelClass = this.constructor;
+        var pk = ModelClass.getPrimaryKey();
+        return ModelClass.forceDelete(this[pk]);
+    }
+
+    static hydrate(record) {
+        if (!record || typeof record !== "object") return record;
+        if (record instanceof this) return record;
+        var instance = Object.create(this.prototype);
+        return Object.assign(instance, record);
+    }
+
+    static hydrateMany(records) {
+        if (!Array.isArray(records)) return [];
+        var self = this;
+        return records.map(function (row) {
+            return self.hydrate(row);
+        });
     }
 }
 
