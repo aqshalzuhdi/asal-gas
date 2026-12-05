@@ -243,6 +243,10 @@ function getRowIndex(sheetName, forceRebuild) {
     var memKey = (useSoftDeletes ? "SD_" : "RAW_") + sheetName;
     var cacheKey = (useSoftDeletes ? "IDX_" : "IDX_RAW_") + sheetName;
 
+    if (forceRebuild) {
+        delete _REQ_MEM.rows[sheetName];
+    }
+
     if (!forceRebuild && _REQ_MEM.indexes[memKey]) {
         return _REQ_MEM.indexes[memKey];
     }
@@ -289,11 +293,13 @@ function getRowIndex(sheetName, forceRebuild) {
         var sheetRowNum = r + 1;
 
         var rawId = idIdx !== -1 ? row[idIdx] : null;
-        var idStr = (rawId !== null && rawId !== undefined && rawId !== "") ? String(rawId) : null;
+        var idStr = (rawId !== null && rawId !== undefined && String(rawId).trim() !== "")
+            ? String(rawId).trim()
+            : null;
 
-        if (idStr !== null) {
+        if (idStr !== null && /^\d+$/.test(idStr)) {
             var numId = parseInt(idStr, 10);
-            if (!isNaN(numId) && String(numId) === idStr && numId > indexObj.maxId) {
+            if (numId > indexObj.maxId) {
                 indexObj.maxId = numId;
             }
         }
@@ -655,6 +661,12 @@ function _requiresTextCellFormat(val) {
     return /^(0\d+|\+\d+|=)/.test(String(val));
 }
 
+function _flushSpreadsheet() {
+    if (typeof SpreadsheetApp !== "undefined" && typeof SpreadsheetApp.flush === "function") {
+        SpreadsheetApp.flush();
+    }
+}
+
 function find(sheet_name, id, options) {
     ensureModelResolved(sheet_name);
 
@@ -734,6 +746,10 @@ function create(sheet_name, payload) {
         }
 
         var pk = getModelPrimaryKey(sheet_name);
+        if (headers.indexOf(pk) === -1) {
+            return { status: false, message: "Primary key column '" + pk + "' not found in sheet '" + sheet_name + "'." };
+        }
+
         var data = prepareModelInputData(sheet_name, payload.data, { force: Boolean(payload.force) });
         var useTimestamps = isModelTimestampsEnabled(sheet_name);
         var useSoftDeletes = isModelSoftDeletesEnabled(sheet_name);
@@ -756,9 +772,19 @@ function create(sheet_name, payload) {
 
         var currentIndex = getRowIndex(sheet_name, true);
         var hasExplicitPk = data.hasOwnProperty(pk) && data[pk] !== undefined && data[pk] !== null && String(data[pk]).trim() !== "";
-        var defId = hasExplicitPk ? data[pk] : (currentIndex.maxId + 1);
-        var now = new Date();
+        var defId = hasExplicitPk ? String(data[pk]).trim() : (currentIndex.maxId + 1);
 
+        if (hasExplicitPk) {
+            if (/^\d+$/.test(defId)) {
+                defId = parseInt(defId, 10);
+            }
+            var defIdKey = String(defId);
+            if (currentIndex.byId.hasOwnProperty(defIdKey) || currentIndex.trashedById.hasOwnProperty(defIdKey)) {
+                return { status: false, message: "Duplicate primary key '" + defIdKey + "' in sheet '" + sheet_name + "'." };
+            }
+        }
+
+        var now = new Date();
         var values = [];
         for (var i = 0; i < headers.length; i++) {
             var colName = headers[i];
@@ -784,6 +810,7 @@ function create(sheet_name, payload) {
         }
 
         getSheet.getRange(newRow, 1, 1, values.length).setValues([values]);
+        _flushSpreadsheet();
         invalidateSheetCache(sheet_name, false);
 
         var responseData = Object.assign({}, data);
@@ -829,6 +856,10 @@ function bulkCreate(sheet_name, payloadOrRecords) {
         }
 
         var pk = getModelPrimaryKey(sheet_name);
+        if (headers.indexOf(pk) === -1) {
+            return { status: false, message: "Primary key column '" + pk + "' not found in sheet '" + sheet_name + "'." };
+        }
+
         var useTimestamps = isModelTimestampsEnabled(sheet_name);
         var useSoftDeletes = isModelSoftDeletesEnabled(sheet_name);
 
@@ -868,6 +899,7 @@ function bulkCreate(sheet_name, payloadOrRecords) {
 
         var currentIndex = getRowIndex(sheet_name, true);
         var nextId = currentIndex.maxId + 1;
+        var seenBatchIds = {};
         var now = new Date();
         var startRow = getSheet.getLastRow() + 1;
 
@@ -878,9 +910,20 @@ function bulkCreate(sheet_name, payloadOrRecords) {
         for (var i = 0; i < normalizedRecords.length; i++) {
             var item = normalizedRecords[i];
             var hasExplicitPk = item.hasOwnProperty(pk) && item[pk] !== undefined && item[pk] !== null && String(item[pk]).trim() !== "";
-            var assignedId = hasExplicitPk ? item[pk] : (nextId++);
-            var rowValues = [];
+            var assignedId = hasExplicitPk ? String(item[pk]).trim() : (nextId++);
 
+            if (hasExplicitPk) {
+                if (/^\d+$/.test(assignedId)) {
+                    assignedId = parseInt(assignedId, 10);
+                }
+                var idKey = String(assignedId);
+                if (currentIndex.byId.hasOwnProperty(idKey) || currentIndex.trashedById.hasOwnProperty(idKey) || seenBatchIds[idKey]) {
+                    return { status: false, message: "Duplicate primary key '" + idKey + "' at index " + i + "." };
+                }
+            }
+            seenBatchIds[String(assignedId)] = true;
+
+            var rowValues = [];
             for (var c = 0; c < headers.length; c++) {
                 var colName = headers[c];
                 if (colName === pk) {
@@ -930,6 +973,7 @@ function bulkCreate(sheet_name, payloadOrRecords) {
         }
 
         getSheet.getRange(startRow, 1, rowsMatrix.length, headers.length).setValues(rowsMatrix);
+        _flushSpreadsheet();
         invalidateSheetCache(sheet_name, false);
 
         return {
@@ -2039,6 +2083,9 @@ function update(sheet_name, payload) {
         }
 
         getSheet.getRange(targetSheetRow, 1, 1, headers.length).setValues([updatedRow]);
+
+        _flushSpreadsheet();
+
         invalidateSheetCache(sheet_name, false);
 
         var responseData = {};
@@ -2097,10 +2144,12 @@ function destroy(sheet_name, id) {
 
         if (useSoftDeletes && colMap.hasOwnProperty("deleted_at")) {
             getSheet.getRange(targetSheetRow, colMap["deleted_at"] + 1).setValue(new Date());
+            _flushSpreadsheet();
             invalidateSheetCache(sheet_name, false);
             return { status: true, message: "Data successfully deleted." };
         } else {
             getSheet.deleteRow(targetSheetRow);
+            _flushSpreadsheet();
             invalidateSheetCache(sheet_name, false);
             return { status: true, message: "Data permanently deleted." };
         }
@@ -2160,6 +2209,8 @@ function restore(sheet_name, id) {
             getSheet.getRange(targetSheetRow, colMap["updated_at"] + 1).setValue(new Date());
         }
 
+        _flushSpreadsheet();
+
         invalidateSheetCache(sheet_name, false);
         return { status: true, message: "Data successfully restored." };
     });
@@ -2206,6 +2257,9 @@ function forceDelete(sheet_name, id) {
         }
 
         getSheet.deleteRow(targetSheetRow);
+
+        _flushSpreadsheet();
+
         invalidateSheetCache(sheet_name, false);
         return { status: true, message: "Data permanently deleted." };
     });
