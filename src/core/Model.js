@@ -30,7 +30,17 @@ class ModelQueryBuilder {
     }
 
     where(column, operatorOrValue, value) {
-        if (column && typeof column === "object" && !Array.isArray(column)) {
+        if (Array.isArray(column)) {
+            for (var a = 0; a < column.length; a++) {
+                var item = column[a];
+                if (Array.isArray(item) && item.length >= 2) {
+                    this.where.apply(this, item);
+                }
+            }
+            return this;
+        }
+
+        if (column && typeof column === "object") {
             var keys = Object.keys(column);
             for (var i = 0; i < keys.length; i++) {
                 this.where(keys[i], column[keys[i]]);
@@ -38,8 +48,10 @@ class ModelQueryBuilder {
             return this;
         }
 
+        var isRelationCol = String(column || "").indexOf(".") !== -1;
+
         if (arguments.length === 2) {
-            if (!Object.prototype.hasOwnProperty.call(this._filters, column)) {
+            if (!isRelationCol && !Object.prototype.hasOwnProperty.call(this._filters, column)) {
                 this._filters[column] = operatorOrValue;
             } else {
                 this._postFilters.push({ column: column, operator: "=", value: operatorOrValue });
@@ -50,9 +62,9 @@ class ModelQueryBuilder {
         var op = String(operatorOrValue || "=").trim().toLowerCase();
         var hasExistingFilter = Object.prototype.hasOwnProperty.call(this._filters, column);
 
-        if (!hasExistingFilter && (op === "=" || op === "==")) {
+        if (!isRelationCol && !hasExistingFilter && (op === "=" || op === "==")) {
             this._filters[column] = value;
-        } else if (!hasExistingFilter && (op === "!=" || op === "<>" || op === ">" || op === ">=" || op === "<" || op === "<=" || op === "like")) {
+        } else if (!isRelationCol && !hasExistingFilter && (op === "!=" || op === "<>" || op === ">" || op === ">=" || op === "<" || op === "<=" || op === "like")) {
             this._filters[column] = { operator: (op === "<>" ? "!=" : op.toUpperCase()), value: value };
         } else {
             this._postFilters.push({ column: column, operator: op === "==" ? "=" : op, value: value });
@@ -201,10 +213,38 @@ class ModelQueryBuilder {
         return paths;
     }
 
+    _validateRelations(relations) {
+        if (!Array.isArray(relations)) return;
+
+        for (var i = 0; i < relations.length; i++) {
+            var path = String(relations[i] || "").trim();
+            if (!path || path === "*" || path === "auto" || path === "none") continue;
+
+            var segments = path.split(".");
+            var currentClass = this.ModelClass;
+
+            for (var s = 0; s < segments.length; s++) {
+                var relName = segments[s].trim();
+                var descriptor = Model.getRelation(currentClass, relName);
+                if (!descriptor) {
+                    throw new Error(
+                        "Call to undefined relationship [" + relName + "] on model [" + currentClass.name + "]."
+                    );
+                }
+                var nextMeta = Model.resolve(descriptor.relatedModel);
+                if (!nextMeta || !nextMeta.modelClass) break;
+                currentClass = nextMeta.modelClass;
+            }
+        }
+    }
+
     _resolveRelationsOption(explicitWith) {
         var postFilterRels = this._collectPostFilterRelations();
 
         if (this._relations.length > 0 || postFilterRels.length > 0) {
+            this._validateRelations(this._relations);
+            this._validateRelations(postFilterRels);
+
             if (explicitWith === "*" || explicitWith === "auto" ||
                 this._relations.indexOf("*") !== -1 || this._relations.indexOf("auto") !== -1) {
                 return "*";
@@ -232,17 +272,85 @@ class ModelQueryBuilder {
                     merged.push(postFilterRels[p]);
                 }
             }
+
+            this._validateRelations(merged);
             return merged;
         }
 
         if (explicitWith !== undefined && explicitWith !== null && explicitWith !== "") {
+            var explicitList = Array.isArray(explicitWith)
+                ? explicitWith
+                : String(explicitWith).split(",").map(function (s) { return s.trim(); }).filter(Boolean);
+            this._validateRelations(explicitList);
             return explicitWith;
         }
 
         var meta = this._meta || Model.resolve(this.ModelClass);
-        return (meta && Array.isArray(meta.defaultWith) && meta.defaultWith.length > 0)
-            ? meta.defaultWith
-            : "none";
+        if (meta && Array.isArray(meta.defaultWith) && meta.defaultWith.length > 0) {
+            this._validateRelations(meta.defaultWith);
+            return meta.defaultWith;
+        }
+        return "none";
+    }
+
+    _fillMissingRelations(records, TargetClass, withOption) {
+        if (!records || !TargetClass || !withOption || withOption === "none") return;
+
+        var list = Array.isArray(records) ? records : [records];
+        if (list.length === 0) return;
+
+        var paths = [];
+        if (withOption === "*" || withOption === "auto") {
+            paths = Object.keys(Model.getAllRelations(TargetClass));
+        } else if (Array.isArray(withOption)) {
+            paths = withOption.slice();
+        } else if (typeof withOption === "string") {
+            paths = withOption.split(",").map(function (s) { return s.trim(); }).filter(Boolean);
+        }
+
+        if (paths.length === 0) return;
+
+        var grouped = {};
+        var topKeys = [];
+        for (var i = 0; i < paths.length; i++) {
+            var path = String(paths[i] || "").trim();
+            if (!path || path === "*" || path === "auto" || path === "none") continue;
+
+            var dotIdx = path.indexOf(".");
+            var head = dotIdx === -1 ? path : path.slice(0, dotIdx).trim();
+            var tail = dotIdx === -1 ? "" : path.slice(dotIdx + 1).trim();
+
+            if (!grouped[head]) {
+                grouped[head] = [];
+                topKeys.push(head);
+            }
+            if (tail && grouped[head].indexOf(tail) === -1) {
+                grouped[head].push(tail);
+            }
+        }
+
+        for (var k = 0; k < topKeys.length; k++) {
+            var relName = topKeys[k];
+            var desc = Model.getRelation(TargetClass, relName);
+            if (!desc) continue;
+
+            var isCollection = desc.type === "hasMany" || desc.type === "belongsToMany";
+            var subPaths = grouped[relName];
+            var childMeta = subPaths.length > 0 ? Model.resolve(desc.relatedModel) : null;
+
+            for (var r = 0; r < list.length; r++) {
+                var row = list[r];
+                if (!row || typeof row !== "object") continue;
+
+                if (row[relName] === undefined) {
+                    row[relName] = isCollection ? [] : null;
+                }
+
+                if (subPaths.length > 0 && row[relName] !== null && childMeta && childMeta.modelClass) {
+                    this._fillMissingRelations(row[relName], childMeta.modelClass, subPaths);
+                }
+            }
+        }
     }
 
     _buildReadFilters(extra) {
@@ -394,7 +502,8 @@ class ModelQueryBuilder {
         }
 
         var queryFilters = Object.assign({}, rawInput, this._filters);
-        queryFilters.with = this._resolveRelationsOption(queryFilters.with);
+        var resolvedWith = this._resolveRelationsOption(queryFilters.with);
+        queryFilters.with = resolvedWith;
 
         if (this._groupBy && !queryFilters.group_by) {
             queryFilters.group_by = this._groupBy;
@@ -434,6 +543,9 @@ class ModelQueryBuilder {
             if (!res || !res.status) {
                 return res;
             }
+            if (!queryFilters.group_by && Array.isArray(res.data)) {
+                this._fillMissingRelations(res.data, this.ModelClass, resolvedWith);
+            }
             if (res.draw === undefined) {
                 res.draw = parseInt(rawInput.draw, 10) || 0;
             }
@@ -452,6 +564,8 @@ class ModelQueryBuilder {
         }
 
         var allRows = Array.isArray(unpagedRes.data) ? unpagedRes.data : [];
+        this._fillMissingRelations(allRows, this.ModelClass, resolvedWith);
+
         var filtered = [];
         for (var i = 0; i < allRows.length; i++) {
             if (this._matchesPostFilters(allRows[i])) {
@@ -522,6 +636,9 @@ class ModelQueryBuilder {
             : read(table, filters, null, null, this._sort);
 
         var rows = (res && res.status && Array.isArray(res.data)) ? res.data : [];
+        if (!this._groupBy) {
+            this._fillMissingRelations(rows, this.ModelClass, filters.with);
+        }
 
         if (this._postFilters.length > 0 && !this._groupBy) {
             var filtered = [];
@@ -537,7 +654,7 @@ class ModelQueryBuilder {
             rows = rows.slice(0, this._limit);
         }
 
-        return rows;
+        return this.ModelClass.hydrateMany(rows);
     }
 
     first() {
@@ -564,7 +681,7 @@ class ModelQueryBuilder {
         }
 
         var mergedWith = this._resolveRelationsOption(undefined);
-        return find(this.ModelClass.getTable(), id, {
+        var record = find(this.ModelClass.getTable(), id, {
             with: mergedWith,
             with_trashed: this._withTrashed,
             only_trashed: this._onlyTrashed,
@@ -572,6 +689,12 @@ class ModelQueryBuilder {
             make_visible: this._makeVisible.slice(),
             make_hidden: this._makeHidden.slice()
         });
+
+        if (record && typeof record === "object") {
+            this._fillMissingRelations(record, this.ModelClass, mergedWith);
+        }
+
+        return this.ModelClass.hydrate(record);
     }
 
     paginate(perPage, page) {
@@ -583,7 +706,11 @@ class ModelQueryBuilder {
 
         if (!hasPostFilters) {
             var pagedFilters = this._buildReadFilters({ page: pg, per_page: per });
-            return read(table, pagedFilters, pg, per, this._sort);
+            var pagedRes = read(table, pagedFilters, pg, per, this._sort);
+            if (pagedRes && pagedRes.status && !this._groupBy && Array.isArray(pagedRes.data)) {
+                this._fillMissingRelations(pagedRes.data, this.ModelClass, pagedFilters.with);
+            }
+            return pagedRes;
         }
 
         var unpagedFilters = this._buildReadFilters();
@@ -596,6 +723,8 @@ class ModelQueryBuilder {
         }
 
         var allRows = Array.isArray(res.data) ? res.data : [];
+        this._fillMissingRelations(allRows, this.ModelClass, unpagedFilters.with);
+
         var filtered = [];
         for (var i = 0; i < allRows.length; i++) {
             if (this._matchesPostFilters(allRows[i])) {
@@ -925,6 +1054,49 @@ class Model {
             return forceDelete(this.getTable(), id);
         }
         return destroy(this.getTable(), id);
+    }
+
+    update(data) {
+        var ModelClass = this.constructor;
+        var pk = ModelClass.getPrimaryKey();
+        var res = ModelClass.update(this[pk], data);
+        if (res && res.status && res.data) {
+            Object.assign(this, res.data);
+        }
+        return res;
+    }
+
+    delete() {
+        var ModelClass = this.constructor;
+        var pk = ModelClass.getPrimaryKey();
+        return ModelClass.destroy(this[pk]);
+    }
+
+    restore() {
+        var ModelClass = this.constructor;
+        var pk = ModelClass.getPrimaryKey();
+        return ModelClass.restore(this[pk]);
+    }
+
+    forceDelete() {
+        var ModelClass = this.constructor;
+        var pk = ModelClass.getPrimaryKey();
+        return ModelClass.forceDelete(this[pk]);
+    }
+
+    static hydrate(record) {
+        if (!record || typeof record !== "object") return record;
+        if (record instanceof this) return record;
+        var instance = Object.create(this.prototype);
+        return Object.assign(instance, record);
+    }
+
+    static hydrateMany(records) {
+        if (!Array.isArray(records)) return [];
+        var self = this;
+        return records.map(function (row) {
+            return self.hydrate(row);
+        });
     }
 }
 

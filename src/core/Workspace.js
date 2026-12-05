@@ -292,3 +292,16 @@ function inspectWorkspace() {
 function setupWorkspace(options) {
     return WorkspaceSetup.init(options);
 }
+
+function forceDriveAuth() {
+    var authInfo = ScriptApp.getAuthorizationInfo(ScriptApp.AuthMode.FULL);
+    Logger.log("OAuth status: " + authInfo.getAuthorizationStatus());
+
+    if (authInfo.getAuthorizationStatus() === ScriptApp.AuthorizationStatus.REQUIRED) {
+        Logger.log("Open this URL in your browser to grant Drive permissions:\n" + authInfo.getAuthorizationUrl());
+        return;
+    }
+
+    var root = DriveApp.getRootFolder();
+    Logger.log("Success! Root Folder ID: " + root.getId());
+}
