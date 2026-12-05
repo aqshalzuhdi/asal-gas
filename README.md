@@ -2,7 +2,7 @@
 
 **Laravel-inspired Hybrid Web & REST API MVC framework for Google Apps Script.**
 
-![Version](https://img.shields.io/badge/version-3.0.1-blue.svg)
+![Version](https://img.shields.io/badge/version-3.1.0-blue.svg)
 ![Runtime](https://img.shields.io/badge/runtime-Google%20Apps%20Script%20V8-green.svg)
 ![Node.js](https://img.shields.io/badge/local%20emulator-Node.js%2018%2B-brightgreen.svg)
 ![License](https://img.shields.io/badge/license-MIT-lightgrey.svg)
@@ -311,7 +311,7 @@ Because public HTTP routes are locked against unauthenticated bootstrapping:
 ### 4. Subsequent Updates
 For future releases, run:
 ```bash
-gas deploy "v3.0.1"
+gas deploy "v3.1.0"
 ```
 `gas deploy` automatically reuses your saved `deploymentId` so your production `/exec` URL remains constant.
 
