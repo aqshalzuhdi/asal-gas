@@ -30,7 +30,17 @@ class ModelQueryBuilder {
     }
 
     where(column, operatorOrValue, value) {
-        if (column && typeof column === "object" && !Array.isArray(column)) {
+        if (Array.isArray(column)) {
+            for (var a = 0; a < column.length; a++) {
+                var item = column[a];
+                if (Array.isArray(item) && item.length >= 2) {
+                    this.where.apply(this, item);
+                }
+            }
+            return this;
+        }
+
+        if (column && typeof column === "object") {
             var keys = Object.keys(column);
             for (var i = 0; i < keys.length; i++) {
                 this.where(keys[i], column[keys[i]]);
@@ -38,8 +48,10 @@ class ModelQueryBuilder {
             return this;
         }
 
+        var isRelationCol = String(column || "").indexOf(".") !== -1;
+
         if (arguments.length === 2) {
-            if (!Object.prototype.hasOwnProperty.call(this._filters, column)) {
+            if (!isRelationCol && !Object.prototype.hasOwnProperty.call(this._filters, column)) {
                 this._filters[column] = operatorOrValue;
             } else {
                 this._postFilters.push({ column: column, operator: "=", value: operatorOrValue });
@@ -50,9 +62,9 @@ class ModelQueryBuilder {
         var op = String(operatorOrValue || "=").trim().toLowerCase();
         var hasExistingFilter = Object.prototype.hasOwnProperty.call(this._filters, column);
 
-        if (!hasExistingFilter && (op === "=" || op === "==")) {
+        if (!isRelationCol && !hasExistingFilter && (op === "=" || op === "==")) {
             this._filters[column] = value;
-        } else if (!hasExistingFilter && (op === "!=" || op === "<>" || op === ">" || op === ">=" || op === "<" || op === "<=" || op === "like")) {
+        } else if (!isRelationCol && !hasExistingFilter && (op === "!=" || op === "<>" || op === ">" || op === ">=" || op === "<" || op === "<=" || op === "like")) {
             this._filters[column] = { operator: (op === "<>" ? "!=" : op.toUpperCase()), value: value };
         } else {
             this._postFilters.push({ column: column, operator: op === "==" ? "=" : op, value: value });
