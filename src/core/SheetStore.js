@@ -658,6 +658,9 @@ function ensureModelResolved(sheetName) {
 }
 
 function _requiresTextCellFormat(val) {
+    if (typeof val === "string" && /^-?\d+\.\d+$/.test(val.trim())) {
+        return true;
+    }
     return /^(0\d+|\+\d+|=)/.test(String(val));
 }
 

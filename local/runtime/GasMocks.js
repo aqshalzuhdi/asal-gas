@@ -460,6 +460,7 @@ function installGasGlobals() {
             const method = String(params.method || "get").toUpperCase();
             const headers = Object.assign({}, params.headers || {});
             const redirect = params.followRedirects === false ? "manual" : "follow";
+            const timeoutMs = Number(params.timeout || process.env.GAS_FETCH_TIMEOUT_MS || 120000);
             let bodyBuffer = null;
 
             if (params.contentType) {
@@ -489,11 +490,12 @@ function installGasGlobals() {
             const workerScript = `
                 (async () => {
                     try {
+                        const timeout = Number(process.env.__GAS_TIMEOUT_MS || 120000);
                         const opts = {
                             method: process.env.__GAS_METHOD,
                             headers: JSON.parse(process.env.__GAS_HEADERS || "{}"),
                             redirect: process.env.__GAS_REDIRECT || "follow",
-                            signal: AbortSignal.timeout(15000)
+                            signal: AbortSignal.timeout(timeout)
                         };
                         if (process.env.__GAS_HAS_BODY === "1") {
                             opts.body = Buffer.from(process.env.__GAS_BODY_B64 || "", "base64");
@@ -519,7 +521,8 @@ function installGasGlobals() {
 
             const raw = execFileSync(process.execPath, ["-e", workerScript], {
                 encoding: "utf8",
-                timeout: 18000,
+                timeout: timeoutMs + 5000,
+                maxBuffer: 100 * 1024 * 1024,
                 windowsHide: true,
                 env: Object.assign({}, process.env, {
                     __GAS_URL: String(url),
@@ -527,7 +530,8 @@ function installGasGlobals() {
                     __GAS_HEADERS: JSON.stringify(headers),
                     __GAS_REDIRECT: redirect,
                     __GAS_HAS_BODY: bodyBuffer !== null ? "1" : "0",
-                    __GAS_BODY_B64: bodyBuffer !== null ? bodyBuffer.toString("base64") : ""
+                    __GAS_BODY_B64: bodyBuffer !== null ? bodyBuffer.toString("base64") : "",
+                    __GAS_TIMEOUT_MS: String(timeoutMs)
                 })
             });
 
