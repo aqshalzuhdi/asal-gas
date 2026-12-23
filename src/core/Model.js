@@ -1227,8 +1227,7 @@ Model._bypassMassAssignment = false;
             if (typeof globalThis !== "undefined" && typeof globalThis[className] === "function") {
                 return globalThis[className];
             }
-            var candidate = (new Function("return typeof " + className + " !== 'undefined' ? " + className + " : null;"))();
-            return (typeof candidate === "function") ? candidate : null;
+            return null;
         } catch (e) {
             return null;
         }

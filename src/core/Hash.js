@@ -98,7 +98,7 @@ const Hash = {
     },
 
     _generateRandomBytes: function (length) {
-        const seed = Utilities.getUuid() + ":" + new Date().getTime() + ":" + Math.random();
+        const seed = Utilities.getUuid() + ":" + new Date().getTime() + ":" + Utilities.getUuid();
         const digest = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, seed);
         return digest.slice(0, length);
     },

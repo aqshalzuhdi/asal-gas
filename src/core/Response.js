@@ -359,7 +359,16 @@ function formatErrorResponse(err, statusCode, fallbackMessage, context) {
         Logger.log("[ERROR " + code + "] " + rawMessage + (err && err.stack ? "\n" + err.stack : ""));
     }
 
-    if (typeof isDebugEnabled === "function" && isDebugEnabled()) {
+    var _isProdEnv = false;
+    try {
+        if (typeof CONFIG !== "undefined" && typeof CONFIG.getOptional === "function") {
+            _isProdEnv = String(CONFIG.getOptional("ENVIRONMENT", "")).trim().toLowerCase() === "production";
+        }
+    } catch (_) {
+        _isProdEnv = true;
+    }
+
+    if (!_isProdEnv && typeof isDebugEnabled === "function" && isDebugEnabled()) {
         var debugPayload = {
             _isException: true,
             status: false,

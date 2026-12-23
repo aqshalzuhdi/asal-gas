@@ -8,11 +8,7 @@ function _resolveControllerClass(target) {
         if (typeof globalThis !== "undefined" && globalThis[clean] !== undefined) {
             target = globalThis[clean];
         } else {
-            try {
-                target = (new Function("return typeof " + clean + " !== 'undefined' ? " + clean + " : null;"))();
-            } catch (_) {
-                return null;
-            }
+            return null;
         }
     }
 
