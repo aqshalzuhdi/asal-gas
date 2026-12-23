@@ -3217,11 +3217,20 @@ function updateFrameworkFromRemote() {
     }
 
     const remoteFileSet = new Set(allRemoteFiles);
+    const remoteFileSetLower = new Set(allRemoteFiles.map((f) => String(f).toLowerCase()));
+    const generatedCoreFilesLower = new Set(Array.from(generatedCoreFiles).map((f) => String(f).toLowerCase()));
     for (const dirTarget of managedFrameworkDirs) {
         const localFiles = listLocalFilesRecursive(dirTarget);
         for (const localFile of localFiles) {
-            if (generatedCoreFiles.has(localFile)) continue;
+            const lowerFile = String(localFile).toLowerCase();
+            if (generatedCoreFiles.has(localFile) || generatedCoreFilesLower.has(lowerFile)) continue;
             if (!remoteFileSet.has(localFile)) {
+                if (remoteFileSetLower.has(lowerFile)) {
+                    if (gitMergeRecorded) {
+                        spawnSync("git", ["rm", "--cached", "--ignore-unmatch", localFile], { cwd: ROOT_DIR, stdio: "ignore" });
+                    }
+                    continue;
+                }
                 fs.rmSync(path.join(ROOT_DIR, localFile), { force: true });
                 if (gitMergeRecorded) {
                     spawnSync("git", ["rm", "-f", "--ignore-unmatch", localFile], { cwd: ROOT_DIR, stdio: "ignore" });
