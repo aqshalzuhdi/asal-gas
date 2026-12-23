@@ -106,7 +106,7 @@ var Csrf = (function () {
     }
 
     function generateNonce() {
-        var seed = Utilities.getUuid() + ":" + new Date().getTime() + ":" + Math.random();
+        var seed = Utilities.getUuid() + ":" + new Date().getTime() + ":" + Utilities.getUuid();
         var digest = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, seed);
         return bytesToBase64Url(digest.slice(0, 16));
     }

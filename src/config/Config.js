@@ -120,8 +120,8 @@ function generateAppKey() {
         typeof Utilities.getUuid === "function" &&
         typeof Utilities.base64Encode === "function"
     ) {
-        var seedA = Utilities.getUuid() + ":" + Date.now() + ":" + Math.random();
-        var seedB = Utilities.getUuid() + ":" + Math.random() + ":" + new Date().toISOString();
+        var seedA = Utilities.getUuid() + ":" + Date.now() + ":" + Utilities.getUuid();
+        var seedB = Utilities.getUuid() + ":" + Utilities.getUuid() + ":" + new Date().toISOString();
         var digestA = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, seedA);
         var digestB = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, seedB);
         var bytes = [];
@@ -130,10 +130,12 @@ function generateAppKey() {
         return "base64:" + Utilities.base64Encode(bytes);
     }
 
-    var chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    var token = "";
-    for (var k = 0; k < 43; k++) {
-        token += chars.charAt(Math.floor(Math.random() * chars.length));
+    if (typeof require === "function") {
+        var nodeCrypto = require("crypto");
+        if (nodeCrypto && typeof nodeCrypto.randomBytes === "function") {
+            return "base64:" + nodeCrypto.randomBytes(32).toString("base64");
+        }
     }
-    return "base64:" + token + "=";
+
+    throw new Error("Cryptographically secure random generator is unavailable in this runtime.");
 }
