@@ -3102,6 +3102,10 @@ function updateFrameworkFromRemote() {
     };
 
     const filesToSync = allRemoteFiles.filter((relPath) => !isProtectedPath(relPath));
+    const newFrameworkMigrations = allRemoteFiles.filter((relPath) => {
+        if (!/^src\/database\/migrations\/Migration_.*\.js$/.test(relPath)) return false;
+        return !fs.existsSync(path.join(ROOT_DIR, relPath));
+    });
 
     if (!isReexec) {
         console.log("🛡️  Protected project paths (preserved from HEAD):");
@@ -3116,6 +3120,10 @@ function updateFrameworkFromRemote() {
 
     if (dryRun) {
         filesToSync.forEach((f) => console.log(`   - ${f}`));
+        if (newFrameworkMigrations.length > 0) {
+            console.log("\n🗄️  New framework migration(s) to add (never overwrites existing):");
+            newFrameworkMigrations.forEach((m) => console.log(`   + ${m}`));
+        }
         console.log("\nℹ️  Dry run completed. No files were modified.");
         return;
     }
@@ -3243,6 +3251,15 @@ function updateFrameworkFromRemote() {
 
     checkoutFilesFromRef(sourceRef, filesToSync);
     preserveCodeGeneratorTarget(prevCodeGenSource);
+
+    if (newFrameworkMigrations.length > 0) {
+        checkoutFilesFromRef(sourceRef, newFrameworkMigrations);
+        if (gitMergeRecorded) {
+            spawnSync("git", ["add", "--", ...newFrameworkMigrations], { cwd: ROOT_DIR, stdio: "ignore" });
+        }
+        console.log(`🗄️  Added ${newFrameworkMigrations.length} new framework migration(s) (run 'node gas migrate' to apply):`);
+        newFrameworkMigrations.forEach((m) => console.log(`   + ${m}`));
+    }
 
     for (const ignoreFile of mergeManagedFiles) {
         mergeIgnoreFileFromRef(sourceRef, ignoreFile);
