@@ -178,7 +178,7 @@ class UserController extends Controller {
         return {
             status: true,
             code: 200,
-            data: TokenService.activeTokens(user.id)
+            data: TokenService.activeTokens(user.id, request.auth && request.auth.access_token ? request.auth.access_token : "")
         };
     }
 
@@ -206,5 +206,22 @@ class UserController extends Controller {
             message: "All refresh tokens have been revoked.",
             revoked: result.revoked
         };
+    }
+
+    revokeToken(request, id, tokenId) {
+        const targetId = this._resolveTargetId(request, id, null);
+        if (targetId === undefined || targetId === null || targetId === "") {
+            return failResponse("User ID is required.", 422);
+        }
+
+        const user = User.find(targetId);
+        if (!user) {
+            return failResponse("User not found.", 404);
+        }
+
+        const targetTokenId = (tokenId !== undefined && tokenId !== null && tokenId !== "")
+            ? tokenId
+            : request.input("token_id");
+        return TokenService.revokeById(user.id, targetTokenId);
     }
 }

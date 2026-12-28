@@ -47,6 +47,42 @@ function middlewareAuth(requestObject, isPost) {
         return failResponse("Unauthorized", 401);
     }
 
+    // Primary: per-device isolated access token in refresh_tokens
+    if (typeof TokenService !== "undefined" && typeof TokenService.findByAccessToken === "function") {
+        var tokenRecord = TokenService.findByAccessToken(providedKey);
+        if (tokenRecord) {
+            if (
+                tokenRecord.revoked_at !== undefined &&
+                tokenRecord.revoked_at !== null &&
+                String(tokenRecord.revoked_at).trim() !== ""
+            ) {
+                return failResponse("Session revoked.", 401);
+            }
+
+            var expiryRaw = tokenRecord.access_expires_at || tokenRecord.expires_at;
+            if (expiryRaw !== undefined && expiryRaw !== null && String(expiryRaw).trim() !== "") {
+                var tokenExpiresTs = parseDateValue(expiryRaw);
+                if (tokenExpiresTs !== null && Date.now() > tokenExpiresTs) {
+                    return failResponse("Session expired.", 401);
+                }
+            }
+
+            var matchedUser = typeof User !== "undefined" ? User.find(tokenRecord.user_id) : null;
+            if (!matchedUser) {
+                return failResponse("Unauthorized", 401);
+            }
+
+            return {
+                status: true,
+                message: "Authorized",
+                session_id: tokenRecord.id,
+                access_token: providedKey,
+                data: matchedUser
+            };
+        }
+    }
+
+    // Legacy fallback: single users.session column
     var rows = typeof sheetRowsCached === "function" ? sheetRowsCached("users") : sheetRows("users");
     if (!rows || rows.length < 2) {
         return failResponse("Unauthorized", 401);
@@ -108,6 +144,7 @@ function middlewareAuth(requestObject, isPost) {
             return {
                 status: true,
                 message: "Authorized",
+                access_token: providedKey,
                 data: userData
             };
         }
