@@ -19,6 +19,7 @@ const REQUIRED_CORE = [
     "core/View.js",
     "core/Hash.js",
     "core/Csrf.js",
+    "core/TokenService.js",
     "core/SheetStore.js",
     "core/Request.js",
     "core/Router.js",

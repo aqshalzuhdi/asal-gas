@@ -22,6 +22,7 @@
         "src/core/CompiledViews.js",
         "src/core/Hash.js",
         "src/core/Csrf.js",
+        "src/core/TokenService.js",
         "src/core/SheetStore.js",
         "src/core/Router.js",
         "src/core/Migration.js",
