@@ -17,6 +17,9 @@ class UserController extends Controller {
 
         delete raw.session;
         delete raw.session_expires_at;
+        delete raw.refresh_token;
+        delete raw.refresh_token_hash;
+        delete raw.refresh_token_expires_at;
 
         return raw;
     }
@@ -159,5 +162,49 @@ class UserController extends Controller {
         }
 
         return User.forceDelete(user.id);
+    }
+
+    tokens(request, id) {
+        const targetId = this._resolveTargetId(request, id, null);
+        if (targetId === undefined || targetId === null || targetId === "") {
+            return failResponse("User ID is required.", 422);
+        }
+
+        const user = User.find(targetId);
+        if (!user) {
+            return failResponse("User not found.", 404);
+        }
+
+        return {
+            status: true,
+            code: 200,
+            data: TokenService.activeTokens(user.id)
+        };
+    }
+
+    revokeTokens(request, id) {
+        const nested = request.input("data");
+        const targetId = this._resolveTargetId(request, id, nested);
+        if (targetId === undefined || targetId === null || targetId === "") {
+            return failResponse("User ID is required.", 422);
+        }
+
+        const user = User.find(targetId);
+        if (!user) {
+            return failResponse("User not found.", 404);
+        }
+
+        const result = TokenService.revokeAll(user.id);
+        User.forceUpdate(user.id, {
+            session: "",
+            session_expires_at: ""
+        });
+
+        return {
+            status: true,
+            code: 200,
+            message: "All refresh tokens have been revoked.",
+            revoked: result.revoked
+        };
     }
 }
