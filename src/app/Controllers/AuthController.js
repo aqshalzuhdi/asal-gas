@@ -1,4 +1,14 @@
 class AuthController extends Controller {
+    _resolveAuthContext(request) {
+        const auth = request.auth || null;
+        const authUser = (auth && auth.data)
+            ? (Array.isArray(auth.data) ? auth.data[0] : auth.data)
+            : (typeof request.user === "function" ? request.user() : null);
+        const userId = authUser && authUser.id !== undefined ? authUser.id : null;
+        const accessToken = (auth && auth.access_token) ? String(auth.access_token).trim() : "";
+        return { auth, authUser, userId, accessToken };
+    }
+
     login(request) {
         const nested = request.input("data");
         const input = (nested && typeof nested === "object")
@@ -72,13 +82,8 @@ class AuthController extends Controller {
     }
 
     logout(request) {
-        const auth = request.auth;
-        const authUser = (auth && auth.data)
-            ? (Array.isArray(auth.data) ? auth.data[0] : auth.data)
-            : (typeof request.user === "function" ? request.user() : null);
-        const userId = authUser && authUser.id !== undefined ? authUser.id : null;
-
-        if (!userId) {
+        const ctx = this._resolveAuthContext(request);
+        if (!ctx.userId) {
             return failResponse("User ID not found in session.", 401);
         }
 
@@ -95,20 +100,31 @@ class AuthController extends Controller {
             String(input.all_devices || "") === "1";
 
         if (revokeAllDevices) {
-            TokenService.revokeAll(userId);
-        } else if (plainRefreshToken) {
-            TokenService.revoke(plainRefreshToken);
+            TokenService.revokeAll(ctx.userId);
+            User.forceUpdate(ctx.userId, {
+                session: "",
+                session_expires_at: ""
+            });
+            return { status: true, message: "Successfully logged out from all devices." };
         }
 
-        const logoutProcess = User.forceUpdate(userId, {
-            session: "",
-            session_expires_at: ""
-        });
-
-        if (logoutProcess && logoutProcess.status) {
-            return { status: true, message: "Successfully logged out." };
+        let revokedCount = 0;
+        if (plainRefreshToken) {
+            revokedCount += (TokenService.revoke(plainRefreshToken).revoked || 0);
         }
-        return logoutProcess;
+        if (ctx.accessToken) {
+            revokedCount += (TokenService.revokeByAccessToken(ctx.accessToken).revoked || 0);
+        }
+
+        // Only clear legacy users.session if the request authenticated via legacy session (not refresh_tokens)
+        if (!ctx.auth || !ctx.auth.session_id) {
+            User.forceUpdate(ctx.userId, {
+                session: "",
+                session_expires_at: ""
+            });
+        }
+
+        return { status: true, message: "Successfully logged out.", revoked: revokedCount };
     }
 
     verifySession(request) {
@@ -116,5 +132,45 @@ class AuthController extends Controller {
             return failResponse("Unauthorized", 401);
         }
         return request.auth;
+    }
+
+    sessions(request) {
+        const ctx = this._resolveAuthContext(request);
+        if (!ctx.userId) {
+            return failResponse("Unauthorized", 401);
+        }
+
+        return {
+            status: true,
+            code: 200,
+            data: TokenService.activeTokens(ctx.userId, ctx.accessToken)
+        };
+    }
+
+    revokeSession(request, id) {
+        const ctx = this._resolveAuthContext(request);
+        if (!ctx.userId) {
+            return failResponse("Unauthorized", 401);
+        }
+
+        const tokenId = (id !== undefined && id !== null && id !== "")
+            ? id
+            : request.input("id");
+        return TokenService.revokeById(ctx.userId, tokenId);
+    }
+
+    revokeOtherSessions(request) {
+        const ctx = this._resolveAuthContext(request);
+        if (!ctx.userId) {
+            return failResponse("Unauthorized", 401);
+        }
+
+        const result = TokenService.revokeOthers(ctx.userId, ctx.accessToken);
+        return {
+            status: true,
+            code: 200,
+            message: "All other sessions have been revoked.",
+            revoked: result.revoked
+        };
     }
 }

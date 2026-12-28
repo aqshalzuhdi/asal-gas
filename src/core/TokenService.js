@@ -42,6 +42,15 @@ var TokenService = {
         return diff === 0;
     },
 
+    _isRevoked: function (record) {
+        return Boolean(
+            record &&
+            record.revoked_at !== undefined &&
+            record.revoked_at !== null &&
+            String(record.revoked_at).trim() !== ""
+        );
+    },
+
     hashToken: function (plainToken) {
         var normalized = String(plainToken || "").trim();
         if (!normalized) return "";
@@ -67,6 +76,26 @@ var TokenService = {
         return User.find(userOrId);
     },
 
+    findByAccessToken: function (plainAccessToken) {
+        var rawToken = String(plainAccessToken || "").trim();
+        if (!rawToken || typeof RefreshToken === "undefined") return null;
+
+        var accessHash = this.hashToken(rawToken);
+        if (!accessHash) return null;
+
+        try {
+            var record = RefreshToken.where("access_token_hash", accessHash)
+                .withHidden("access_token_hash")
+                .first();
+            if (!record || !this._constantTimeEquals(record.access_token_hash, accessHash)) {
+                return null;
+            }
+            return record;
+        } catch (_) {
+            return null;
+        }
+    },
+
     issue: function (userOrId, options) {
         var opts = options || {};
         var user = this._resolveUserRecord(userOrId);
@@ -79,6 +108,7 @@ var TokenService = {
         var refreshTtlDays = this.getRefreshTtlDays();
 
         var session = generateSessionKey();
+        var accessTokenHash = this.hashToken(session);
         var sessionExpiresAt = new Date(nowMs + accessTtlMinutes * 60 * 1000).toISOString();
 
         var plainRefreshToken = this.generatePlainToken();
@@ -89,8 +119,10 @@ var TokenService = {
         var createdToken = RefreshToken.create({
             user_id: user.id,
             token_hash: tokenHash,
+            access_token_hash: accessTokenHash,
             device_name: deviceName,
             expires_at: refreshExpiresAt,
+            access_expires_at: sessionExpiresAt,
             last_used_at: "",
             revoked_at: ""
         });
@@ -99,13 +131,14 @@ var TokenService = {
             return failResponse("Failed to issue refresh token.", 500);
         }
 
-        var updatePayload = Object.assign({}, opts.extraUserUpdate || {}, {
-            session: session,
-            session_expires_at: sessionExpiresAt
-        });
-
-        var updated = User.forceUpdate(user.id, updatePayload);
-        var safeUser = (updated && updated.data) ? updated.data : User.find(user.id);
+        var extra = opts.extraUserUpdate || {};
+        var safeUser;
+        if (Object.keys(extra).length > 0) {
+            var updated = User.forceUpdate(user.id, extra);
+            safeUser = (updated && updated.data) ? updated.data : User.find(user.id);
+        } else {
+            safeUser = User.find(user.id);
+        }
 
         return {
             status: true,
@@ -113,6 +146,8 @@ var TokenService = {
             expires_at: sessionExpiresAt,
             refresh_token: plainRefreshToken,
             refresh_expires_at: refreshExpiresAt,
+            session_id: (createdToken.data && createdToken.data.id !== undefined) ? createdToken.data.id : null,
+            device_name: deviceName,
             data: safeUser
         };
     },
@@ -125,7 +160,9 @@ var TokenService = {
         }
 
         var tokenHash = this.hashToken(rawToken);
-        var record = RefreshToken.where("token_hash", tokenHash).first();
+        var record = RefreshToken.where("token_hash", tokenHash)
+            .withHidden("token_hash")
+            .first();
 
         if (!record || !this._constantTimeEquals(record.token_hash, tokenHash)) {
             return failResponse("Invalid refresh token.", 401);
@@ -133,7 +170,7 @@ var TokenService = {
 
         var nowIso = new Date().toISOString();
 
-        if (record.revoked_at !== undefined && record.revoked_at !== null && String(record.revoked_at).trim() !== "") {
+        if (this._isRevoked(record)) {
             // Reuse detection: revoke all active tokens for this user
             this.revokeAll(record.user_id);
             return failResponse("Refresh token has been revoked.", 401);
@@ -154,7 +191,7 @@ var TokenService = {
             return failResponse("Unauthorized", 401);
         }
 
-        // Rotate: revoke current refresh token and issue a fresh pair
+        // Rotate: revoke current device token and issue a fresh pair without touching other devices
         RefreshToken.update(record.id, {
             revoked_at: nowIso,
             last_used_at: nowIso
@@ -172,13 +209,15 @@ var TokenService = {
         }
 
         var tokenHash = this.hashToken(rawToken);
-        var record = RefreshToken.where("token_hash", tokenHash).first();
+        var record = RefreshToken.where("token_hash", tokenHash)
+            .withHidden("token_hash")
+            .first();
 
         if (!record || !this._constantTimeEquals(record.token_hash, tokenHash)) {
             return { status: true, revoked: 0 };
         }
 
-        if (record.revoked_at !== undefined && record.revoked_at !== null && String(record.revoked_at).trim() !== "") {
+        if (this._isRevoked(record)) {
             return { status: true, revoked: 0 };
         }
 
@@ -187,6 +226,75 @@ var TokenService = {
         });
 
         return { status: true, revoked: 1 };
+    },
+
+    revokeByAccessToken: function (plainAccessToken) {
+        var record = this.findByAccessToken(plainAccessToken);
+        if (!record || this._isRevoked(record)) {
+            return { status: true, revoked: 0 };
+        }
+
+        RefreshToken.update(record.id, {
+            revoked_at: new Date().toISOString()
+        });
+
+        return { status: true, revoked: 1 };
+    },
+
+    revokeById: function (userId, tokenId) {
+        if (userId === undefined || userId === null || String(userId).trim() === "") {
+            return { status: false, code: 422, message: "User ID is required." };
+        }
+        if (tokenId === undefined || tokenId === null || String(tokenId).trim() === "") {
+            return { status: false, code: 422, message: "Session ID is required." };
+        }
+
+        var record = RefreshToken.where("id", tokenId)
+            .where("user_id", userId)
+            .first();
+
+        if (!record) {
+            return failResponse("Session not found.", 404);
+        }
+
+        if (this._isRevoked(record)) {
+            return { status: true, revoked: 0, message: "Session already revoked." };
+        }
+
+        RefreshToken.update(record.id, {
+            revoked_at: new Date().toISOString()
+        });
+
+        return { status: true, revoked: 1, message: "Session revoked." };
+    },
+
+    revokeOthers: function (userId, currentAccessToken) {
+        if (userId === undefined || userId === null || String(userId).trim() === "") {
+            return { status: true, revoked: 0 };
+        }
+
+        var currentHash = currentAccessToken ? this.hashToken(currentAccessToken) : "";
+        var tokens = RefreshToken.where("user_id", userId)
+            .withHidden("access_token_hash")
+            .get();
+        var list = Array.isArray(tokens) ? tokens : [];
+        var nowIso = new Date().toISOString();
+        var revokedCount = 0;
+
+        for (var i = 0; i < list.length; i++) {
+            var item = list[i];
+            if (!item || this._isRevoked(item)) continue;
+            if (currentHash && item.access_token_hash && this._constantTimeEquals(item.access_token_hash, currentHash)) {
+                continue;
+            }
+
+            RefreshToken.update(item.id, {
+                revoked_at: nowIso
+            });
+            revokedCount++;
+        }
+
+        return { status: true, revoked: revokedCount };
     },
 
     revokeAll: function (userId) {
@@ -201,9 +309,7 @@ var TokenService = {
 
         for (var i = 0; i < list.length; i++) {
             var item = list[i];
-            if (!item) continue;
-            var alreadyRevoked = item.revoked_at !== undefined && item.revoked_at !== null && String(item.revoked_at).trim() !== "";
-            if (alreadyRevoked) continue;
+            if (!item || this._isRevoked(item)) continue;
 
             RefreshToken.update(item.id, {
                 revoked_at: nowIso
@@ -214,21 +320,22 @@ var TokenService = {
         return { status: true, revoked: revokedCount };
     },
 
-    activeTokens: function (userId) {
+    activeTokens: function (userId, currentAccessToken) {
         if (userId === undefined || userId === null || String(userId).trim() === "") {
             return [];
         }
 
-        var tokens = RefreshToken.where("user_id", userId).get();
+        var currentHash = currentAccessToken ? this.hashToken(currentAccessToken) : "";
+        var tokens = RefreshToken.where("user_id", userId)
+            .withHidden("access_token_hash")
+            .get();
         var list = Array.isArray(tokens) ? tokens : [];
         var nowMs = Date.now();
         var active = [];
 
         for (var i = 0; i < list.length; i++) {
             var item = list[i];
-            if (!item) continue;
-            var isRevoked = item.revoked_at !== undefined && item.revoked_at !== null && String(item.revoked_at).trim() !== "";
-            if (isRevoked) continue;
+            if (!item || this._isRevoked(item)) continue;
 
             var expiresTs = parseDateValue(item.expires_at);
             if (expiresTs !== null && nowMs > expiresTs) continue;
@@ -237,6 +344,8 @@ var TokenService = {
                 id: item.id,
                 user_id: item.user_id,
                 device_name: item.device_name || "default",
+                is_current: Boolean(currentHash && item.access_token_hash && this._constantTimeEquals(item.access_token_hash, currentHash)),
+                access_expires_at: item.access_expires_at || "",
                 expires_at: item.expires_at || "",
                 last_used_at: item.last_used_at || "",
                 created_at: item.created_at || ""
