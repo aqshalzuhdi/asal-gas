@@ -3,7 +3,7 @@ class AuthController extends Controller {
         const nested = request.input("data");
         const input = (nested && typeof nested === "object")
             ? nested
-            : request.only(["username", "password"]);
+            : request.only(["username", "password", "device_name"]);
 
         const validation = Validator.make(input, {
             username: "required|string",
@@ -21,38 +21,54 @@ class AuthController extends Controller {
 
         const username = String(input.username).trim();
         const password = input.password;
+        const deviceName = input.device_name ? String(input.device_name).trim() : "default";
 
         const user = User.where("username", username)
             .withHidden("password")
             .first();
 
         if (user && Hash.check(password, user.password)) {
-            const updatePayload = {};
+            const extraUserUpdate = {};
             if (Hash.needsRehash(user.password)) {
-                updatePayload.password = Hash.make(password);
+                extraUserUpdate.password = Hash.make(password);
             }
 
-            let ttlMinutes = parseInt(CONFIG.getOptional("SESSION_TTL_MINUTES", 1440), 10);
-            if (isNaN(ttlMinutes) || ttlMinutes < 1) ttlMinutes = 1440;
+            return TokenService.issue(user, {
+                device_name: deviceName,
+                extraUserUpdate: extraUserUpdate
+            });
+        }
 
-            const session = generateSessionKey();
-            const expiresAt = new Date(Date.now() + ttlMinutes * 60 * 1000).toISOString();
+        return failResponse("Unauthorized", 401);
+    }
 
-            updatePayload.session = session;
-            updatePayload.session_expires_at = expiresAt;
+    refresh(request) {
+        const nested = request.input("data");
+        const input = (nested && typeof nested === "object")
+            ? nested
+            : request.only(["refresh_token", "refreshToken", "device_name"]);
 
-            const updated = User.forceUpdate(user.id, updatePayload);
-            const safeUser = (updated && updated.data) ? updated.data : User.find(user.id);
+        const plainRefreshToken = input.refresh_token !== undefined
+            ? input.refresh_token
+            : input.refreshToken;
 
+        const validation = Validator.make(
+            { refresh_token: plainRefreshToken },
+            { refresh_token: "required|string" }
+        );
+
+        if (validation.fails()) {
             return {
-                status: true,
-                session: session,
-                expires_at: expiresAt,
-                data: safeUser
+                status: false,
+                code: 422,
+                message: validation.firstError(),
+                errors: validation.errors()
             };
         }
 
-        return { status: false, code: 401, message: "Unauthorized" };
+        return TokenService.refresh(plainRefreshToken, {
+            device_name: input.device_name ? String(input.device_name).trim() : ""
+        });
     }
 
     logout(request) {
@@ -63,7 +79,25 @@ class AuthController extends Controller {
         const userId = authUser && authUser.id !== undefined ? authUser.id : null;
 
         if (!userId) {
-            return { status: false, code: 401, message: "User ID not found in session." };
+            return failResponse("User ID not found in session.", 401);
+        }
+
+        const nested = request.input("data");
+        const input = (nested && typeof nested === "object")
+            ? nested
+            : request.only(["refresh_token", "refreshToken", "all_devices"]);
+
+        const plainRefreshToken = input.refresh_token !== undefined
+            ? input.refresh_token
+            : input.refreshToken;
+        const revokeAllDevices = input.all_devices === true ||
+            String(input.all_devices || "").toLowerCase() === "true" ||
+            String(input.all_devices || "") === "1";
+
+        if (revokeAllDevices) {
+            TokenService.revokeAll(userId);
+        } else if (plainRefreshToken) {
+            TokenService.revoke(plainRefreshToken);
         }
 
         const logoutProcess = User.forceUpdate(userId, {
@@ -79,7 +113,7 @@ class AuthController extends Controller {
 
     verifySession(request) {
         if (!request.auth) {
-            return { status: false, code: 401, message: "Unauthorized" };
+            return failResponse("Unauthorized", 401);
         }
         return request.auth;
     }
